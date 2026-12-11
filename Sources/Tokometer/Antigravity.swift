@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -16,21 +17,150 @@ import SQLite3
 /// by "gemini-3.8-flash" or "gemini-3.8-flash-n", which differ in speed), so samples use the
 /// backend model and keep the requested one alongside.
 extension Scanner {
-    func scanAntigravity(cutoff: Date, dirs: [URL]? = nil, _ out: inout [Sample]) {
-        let fm = FileManager.default
+    struct RawAgyStep {
+        let start: Double
+        let end: Double
+        let tokens: Int
+        let modelEnum: Int
+        let explicitRequested: String?
+        let responseId: String?
+        let generation: Int64?
+    }
+
+    private struct AgyDBJob {
+        let path: String
+        let stamp: Double
+        let size: UInt64
+        let state: FileState
+    }
+
+    private struct AgyDBResult {
+        let path: String
+        let stamp: Double
+        var state: FileState
+        let steps: [RawAgyStep]
+        let served: [String: String]
+        let servedAt: [Int64: String]
+        let updatedNames: Bool
+        let ok: Bool
+    }
+
+    func scanAntigravity(cutoff: Date, dirs: [URL]? = nil, seenKeys: inout Set<String>?, _ out: inout [Sample]) {
+        let cutoffUnix = cutoff.timeIntervalSince1970
+        var jobs: [AgyDBJob] = []
+
         for dir in dirs ?? antigravityConversationDirs() {
-            guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
-            for name in names where name.hasSuffix(".db") {
-                let path = dir.appendingPathComponent(name).path
-                // The WAL changes before the main file does, so it counts toward "modified".
-                let stamp = [path, path + "-wal"].compactMap {
-                    (try? fm.attributesOfItem(atPath: $0)[.modificationDate] as? Date)?.timeIntervalSince1970
-                }.max() ?? 0
-                if stamp < cutoff.timeIntervalSince1970 { cache.files[path] = nil; continue }
-                var st = cache.files[path] ?? FileState()
+            let dirPath = dir.path
+            guard let dp = opendir(dirPath) else { continue }
+            defer { closedir(dp) }
+
+            var dbNames: [String] = []
+            var walNames = Set<String>()
+            while let ent = readdir(dp) {
+                let namePtr = withUnsafePointer(to: &ent.pointee.d_name) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { $0 }
+                }
+                if namePtr[0] == 0x2E { continue }
+                let name = String(cString: namePtr)
+                if name.hasSuffix(".db") {
+                    dbNames.append(name)
+                } else if name.hasSuffix(".db-wal") {
+                    walNames.insert(name)
+                }
+            }
+
+            for name in dbNames {
+                let path = dirPath + "/" + name
+                let dbStat = fastStat(path)
+                var stamp = dbStat?.mtime ?? 0
+                var size = dbStat?.size ?? 0
+                let walName = name + "-wal"
+                if walNames.contains(walName), let ws = fastStat(dirPath + "/" + walName) {
+                    if ws.mtime > stamp { stamp = ws.mtime }
+                    size &+= ws.size
+                }
+                if stamp < cutoffUnix {
+                    cache.files[path] = nil
+                    continue
+                }
+                seenKeys?.insert(path)
+                let st = cache.files[path] ?? FileState()
                 if st.stamp == stamp { continue }
-                if readAntigravity(path: path, &st, &out) { st.stamp = stamp }
-                cache.files[path] = st
+                jobs.append(AgyDBJob(path: path, stamp: stamp, size: size, state: st))
+            }
+        }
+
+        processAntigravityJobs(jobs, now: Date().timeIntervalSince1970, &out)
+    }
+
+    func scanAntigravity(cutoff: Date, dirs: [URL]? = nil, _ out: inout [Sample]) {
+        var ignored: Set<String>? = nil
+        scanAntigravity(cutoff: cutoff, dirs: dirs, seenKeys: &ignored, &out)
+    }
+
+    func scanAntigravityPaths(_ paths: Set<String>, cutoff: Date, now: Double, _ out: inout [Sample]) {
+        let cutoffUnix = cutoff.timeIntervalSince1970
+        var jobs: [AgyDBJob] = []
+        for path in paths.sorted() {
+            let dbStat = fastStat(path)
+            var stamp = dbStat?.mtime ?? 0
+            var size = dbStat?.size ?? 0
+            if let ws = fastStat(path + "-wal") {
+                if ws.mtime > stamp { stamp = ws.mtime }
+                size &+= ws.size
+            }
+            if stamp == 0 || stamp < cutoffUnix {
+                cache.files[path] = nil
+                continue
+            }
+            let st = cache.files[path] ?? FileState()
+            if st.stamp == stamp { continue }
+            jobs.append(AgyDBJob(path: path, stamp: stamp, size: size, state: st))
+        }
+        processAntigravityJobs(jobs, now: now, &out)
+    }
+
+    private func processAntigravityJobs(_ jobs: [AgyDBJob], now: Double, _ out: inout [Sample]) {
+        guard !jobs.isEmpty else { return }
+
+        let order = jobs.indices.sorted { jobs[$0].size > jobs[$1].size }
+        var results = [AgyDBResult?](repeating: nil, count: jobs.count)
+        results.withUnsafeMutableBufferPointer { buf in
+            let ptr = buf.baseAddress!
+            parallelFor(count: order.count) { slot in
+                let i = order[slot]
+                let job = jobs[i]
+                var st = job.state
+                let (steps, served, servedAt, updatedNames, ok) = Scanner.readAntigravityDB(path: job.path, &st)
+                if ok { st.stamp = job.stamp }
+                ptr[i] = AgyDBResult(
+                    path: job.path, stamp: job.stamp, state: st,
+                    steps: steps, served: served, servedAt: servedAt,
+                    updatedNames: updatedNames, ok: ok
+                )
+            }
+        }
+
+        var anyNamesUpdated = false
+        for r in results {
+            guard let r else { continue }
+            cache.files[r.path] = r.state
+            if r.updatedNames { anyNamesUpdated = true }
+        }
+        if anyNamesUpdated { refreshAgyModelNames() }
+
+        for r in results {
+            guard let r, !r.steps.isEmpty else { continue }
+            for step in r.steps {
+                let requested = step.explicitRequested ?? cache.agyModels[step.modelEnum]
+                let actual = step.responseId.flatMap { r.served[$0] } ?? step.generation.flatMap { r.servedAt[$0] }
+                add(Sample(source: .antigravity,
+                           model: actual ?? requested ?? "model-\(step.modelEnum)",
+                           end: step.end,
+                           duration: step.end - step.start,
+                           tokens: step.tokens,
+                           requested: actual != nil && actual != requested ? requested : nil),
+                    now: now, &out)
             }
         }
     }
@@ -61,54 +191,60 @@ extension Scanner {
         return antigravityConversationDirs().filter { !original.contains($0.standardizedFileURL.path) }
     }
 
-    /// Returns false if the DB couldn't be read (retried next scan).
-    private func readAntigravity(path: String, _ st: inout FileState, _ out: inout [Sample]) -> Bool {
+    /// Thread-safe SQLite + zero-alloc protobuf reader for a single Antigravity conversation DB.
+    /// Queries `steps` first so WAL touches without new completed step_type=15 rows skip `gen_metadata` entirely.
+    private static func readAntigravityDB(
+        path: String, _ st: inout FileState
+    ) -> (steps: [RawAgyStep], served: [String: String], servedAt: [Int64: String], updatedNames: Bool, ok: Bool) {
         var db: OpaquePointer?
         guard sqlite3_open_v2("file:\(path)?mode=ro", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK
-        else { sqlite3_close(db); return false }
+        else { sqlite3_close(db); return ([], [:], [:], false, false) }
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 1000)
-
-        var served: [String: String] = [:]   // response id -> backend model
-        var servedAt: [Int64: String] = [:]  // generation index -> backend model
-        var names: [Int: [String: Int]] = [:]
-        let namesOK = forEachRow(db, "SELECT idx, data FROM gen_metadata") { stmt in
-            let gen = PB(blob(stmt, 1))
-            if let run = gen.bytes(1).map(PB.init), let model = run.string(19) {
-                servedAt[sqlite3_column_int64(stmt, 0)] = model
-                if let rid = run.bytes(4).map(PB.init)?.string(11) { served[rid] = model }
-            }
-            if let cfg = gen.bytes(3).map(PB.init), let id = cfg.varint(1), let name = cfg.string(28) {
-                names[Int(id), default: [:]][name, default: 0] += 1
-            }
-            return true
-        }
-        st.agyNames = names
-        cache.files[path] = st   // so this conversation's names count below
-        refreshAgyModelNames()
+        // One-shot sequential read: cap SQLite page cache to 256 KB per worker connection (default is ~8 MB).
+        sqlite3_exec(db, "PRAGMA cache_size = -256;", nil, nil, nil)
 
         let after = st.agyLastIdx ?? -1
         var lastDone = after
-        let ok = forEachRow(db, "SELECT idx, metadata FROM steps WHERE step_type = 15 AND idx > \(after) ORDER BY idx") { stmt in
+        var rawSteps: [RawAgyStep] = []
+
+        let stepsOK = forEachAgyRow(
+            db,
+            "SELECT idx, metadata FROM steps WHERE step_type = 15 AND idx > ? ORDER BY idx",
+            bind: Int64(after)
+        ) { stmt in
             let idx = Int(sqlite3_column_int64(stmt, 0))
-            let meta = PB(blob(stmt, 1))
-            // Still streaming: stop here and pick it up once it completes.
-            guard let end = meta.timestamp(7) else { return false }
+            guard let ptr = sqlite3_column_blob(stmt, 1) else { return false }
+            let meta = PBView(base: ptr.assumingMemoryBound(to: UInt8.self), count: Int(sqlite3_column_bytes(stmt, 1)))
+            guard let parsed = decodeStepMetadata(meta) else { return false }
             lastDone = idx
-            guard let start = meta.timestamp(1), let usage = meta.bytes(9).map(PB.init),
-                  let tokens = usage.varint(3) else { return true }
-            let id = Int(usage.varint(1) ?? 0)
-            // nil when the logs never name this model
-            let requested = meta.bytes(24).map(PB.init)?.string(8) ?? cache.agyModels[id]
-            let generation = meta.bytes(20).map { Int64(PB($0).varint(3) ?? 0) }
-            let actual = usage.string(11).flatMap { served[$0] } ?? generation.flatMap { servedAt[$0] }
-            add(Sample(source: .antigravity, model: actual ?? requested ?? "model-\(id)", end: end,
-                       duration: end - start, tokens: Int(tokens),
-                       requested: actual != nil && actual != requested ? requested : nil), &out)
+            if let step = parsed.step {
+                rawSteps.append(step)
+            }
             return true
         }
-        st.agyLastIdx = lastDone
-        return ok && namesOK
+        // Fast bailout: WAL changed (e.g. non-step-15 or still streaming) and we already have this DB's enum names.
+        if rawSteps.isEmpty && st.agyNames != nil {
+            st.agyLastIdx = lastDone
+            return ([], [:], [:], false, stepsOK)
+        }
+
+        var served: [String: String] = [:]
+        var servedAt: [Int64: String] = [:]
+        var names: [Int: [String: Int]] = [:]
+        let namesOK = forEachAgyRow(db, "SELECT idx, data FROM gen_metadata", bind: nil) { stmt in
+            guard let ptr = sqlite3_column_blob(stmt, 1) else { return true }
+            let gen = PBView(base: ptr.assumingMemoryBound(to: UInt8.self), count: Int(sqlite3_column_bytes(stmt, 1)))
+            let rowIdx = sqlite3_column_int64(stmt, 0)
+            decodeGenMetadata(gen, idx: rowIdx, served: &served, servedAt: &servedAt, names: &names)
+            return true
+        }
+        if namesOK {
+            st.agyLastIdx = lastDone
+            st.agyNames = names
+            return (rawSteps, served, servedAt, true, stepsOK)
+        }
+        return ([], [:], [:], false, false)
     }
 
     /// The same enum is sometimes logged under an alias ("gemini-3.8-flash-high" / "gemini-4-cp");
@@ -126,10 +262,11 @@ extension Scanner {
     }
 
     /// Returns false on any SQLite error (e.g. busy while Antigravity writes), so the DB is retried.
-    private func forEachRow(_ db: OpaquePointer?, _ sql: String, _ body: (OpaquePointer?) -> Bool) -> Bool {
+    private static func forEachAgyRow(_ db: OpaquePointer?, _ sql: String, bind: Int64?, _ body: (OpaquePointer?) -> Bool) -> Bool {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
         defer { sqlite3_finalize(stmt) }
+        if let bind { sqlite3_bind_int64(stmt, 1, bind) }
         var rc = sqlite3_step(stmt)
         while rc == SQLITE_ROW {
             if !body(stmt) { return true }
@@ -138,50 +275,188 @@ extension Scanner {
         return rc == SQLITE_DONE
     }
 
-    private func blob(_ stmt: OpaquePointer?, _ col: Int32) -> [UInt8] {
-        guard let p = sqlite3_column_blob(stmt, col) else { return [] }
-        return Array(UnsafeRawBufferPointer(start: p, count: Int(sqlite3_column_bytes(stmt, col))))
+    // MARK: Zero-allocation protobuf decoders
+
+    private struct StepDecodeResult {
+        /// nil when completed (has timestamp 7) but missing start/usage/tokens; the outer function returns nil when still streaming (no timestamp 7).
+        let step: RawAgyStep?
+    }
+
+    private static func decodeStepMetadata(_ meta: PBView) -> StepDecodeResult? {
+        var startView: PBView?
+        var endView: PBView?
+        var usageView: PBView?
+        var genView: PBView?
+        var reqView: PBView?
+
+        meta.forEachField { field, wire, _, bytes in
+            guard wire == 2 else { return }
+            switch field {
+            case 1: if startView == nil { startView = bytes }
+            case 7: if endView == nil { endView = bytes }
+            case 9: if usageView == nil { usageView = bytes }
+            case 20: if genView == nil { genView = bytes }
+            case 24: if reqView == nil { reqView = bytes }
+            default: break
+            }
+        }
+
+        // Still streaming: no completed timestamp (.7) yet.
+        guard let endView, let end = decodeTimestamp(endView) else { return nil }
+        guard let startView, let start = decodeTimestamp(startView), let usageView else {
+            return StepDecodeResult(step: nil)
+        }
+
+        var modelEnum: UInt64?
+        var tokens: UInt64?
+        var responseIdView: PBView?
+        usageView.forEachField { field, wire, varint, bytes in
+            switch (field, wire) {
+            case (1, 0): if modelEnum == nil { modelEnum = varint }
+            case (3, 0): if tokens == nil { tokens = varint }
+            case (11, 2): if responseIdView == nil { responseIdView = bytes }
+            default: break
+            }
+        }
+        guard let tokens else { return StepDecodeResult(step: nil) }
+
+        var generation: Int64?
+        if let genView {
+            var g: UInt64?
+            genView.forEachField { field, wire, varint, _ in
+                if field == 3, wire == 0, g == nil { g = varint }
+            }
+            generation = Int64(truncatingIfNeeded: g ?? 0)
+        }
+
+        var explicitRequested: String?
+        if let reqView {
+            var nameView: PBView?
+            reqView.forEachField { field, wire, _, bytes in
+                if field == 8, wire == 2, nameView == nil { nameView = bytes }
+            }
+            explicitRequested = nameView?.utf8String()
+        }
+
+        return StepDecodeResult(step: RawAgyStep(
+            start: start,
+            end: end,
+            tokens: Int(truncatingIfNeeded: tokens),
+            modelEnum: Int(truncatingIfNeeded: modelEnum ?? 0),
+            explicitRequested: explicitRequested,
+            responseId: responseIdView?.utf8String(),
+            generation: generation
+        ))
+    }
+
+    private static func decodeGenMetadata(
+        _ gen: PBView,
+        idx: Int64,
+        served: inout [String: String],
+        servedAt: inout [Int64: String],
+        names: inout [Int: [String: Int]]
+    ) {
+        var runView: PBView?
+        var cfgView: PBView?
+        gen.forEachField { field, wire, _, bytes in
+            guard wire == 2 else { return }
+            if field == 1, runView == nil { runView = bytes }
+            else if field == 3, cfgView == nil { cfgView = bytes }
+        }
+
+        if let runView {
+            var infoView: PBView?
+            var modelView: PBView?
+            runView.forEachField { field, wire, _, bytes in
+                guard wire == 2 else { return }
+                if field == 4, infoView == nil { infoView = bytes }
+                else if field == 19, modelView == nil { modelView = bytes }
+            }
+            if let model = modelView?.utf8String() {
+                servedAt[idx] = model
+                if let infoView {
+                    var ridView: PBView?
+                    infoView.forEachField { field, wire, _, bytes in
+                        if field == 11, wire == 2, ridView == nil { ridView = bytes }
+                    }
+                    if let rid = ridView?.utf8String() { served[rid] = model }
+                }
+            }
+        }
+
+        if let cfgView {
+            var idVal: UInt64?
+            var nameView: PBView?
+            cfgView.forEachField { field, wire, varint, bytes in
+                if field == 1, wire == 0, idVal == nil { idVal = varint }
+                else if field == 28, wire == 2, nameView == nil { nameView = bytes }
+            }
+            if let id = idVal, let name = nameView?.utf8String() {
+                names[Int(truncatingIfNeeded: id), default: [:]][name, default: 0] += 1
+            }
+        }
+    }
+
+    private static func decodeTimestamp(_ view: PBView) -> Double? {
+        var sec: UInt64?
+        var nanos: UInt64?
+        view.forEachField { field, wire, varint, _ in
+            guard wire == 0 else { return }
+            if field == 1, sec == nil { sec = varint }
+            else if field == 2, nanos == nil { nanos = varint }
+        }
+        guard let sec else { return nil }
+        return Double(sec) + Double(nanos ?? 0) / 1e9
     }
 }
 
-/// Minimal protobuf reader: first occurrence of each top-level field.
-struct PB {
-    private var varints: [Int: UInt64] = [:]
-    private var blobs: [Int: ArraySlice<UInt8>] = [:]
+/// Zero-allocation protobuf wire view over a raw byte slice.
+struct PBView {
+    let base: UnsafePointer<UInt8>
+    let count: Int
 
-    init(_ b: ArraySlice<UInt8>) {
-        var i = b.startIndex
-        func varint() -> UInt64? {
-            var r: UInt64 = 0, s: UInt64 = 0
-            while i < b.endIndex, s < 64 {
-                let c = b[i]; i += 1
-                r |= UInt64(c & 0x7f) << s; s += 7
+    @inline(__always)
+    func utf8String() -> String? {
+        String(bytes: UnsafeBufferPointer(start: base, count: count), encoding: .utf8)
+    }
+
+    @inline(__always)
+    func forEachField(_ body: (_ field: Int, _ wireType: UInt64, _ varint: UInt64, _ bytes: PBView) -> Void) {
+        var i = 0
+        @inline(__always) func readVarint() -> UInt64? {
+            var r: UInt64 = 0
+            var s: UInt64 = 0
+            while i < count, s < 64 {
+                let c = base[i]
+                i += 1
+                r |= UInt64(c & 0x7F) << s
+                s += 7
                 if c < 0x80 { return r }
             }
             return nil
         }
-        while i < b.endIndex, let key = varint() {
+
+        while i < count, let key = readVarint() {
             let field = Int(key >> 3)
-            switch key & 7 {
-            case 0: guard let v = varint() else { return }; if varints[field] == nil { varints[field] = v }
-            case 1: i += 8
-            case 5: i += 4
+            let wire = key & 7
+            switch wire {
+            case 0:
+                guard let v = readVarint() else { return }
+                body(field, 0, v, PBView(base: base, count: 0))
+            case 1:
+                if i + 8 > count { return }
+                i += 8
+            case 5:
+                if i + 4 > count { return }
+                i += 4
             case 2:
-                guard let n = varint(), n <= UInt64(b.endIndex - i) else { return }
-                if blobs[field] == nil { blobs[field] = b[i..<i + Int(n)] }
-                i += Int(n)
-            default: return
+                guard let n = readVarint(), n <= UInt64(count - i) else { return }
+                let len = Int(n)
+                body(field, 2, 0, PBView(base: base + i, count: len))
+                i += len
+            default:
+                return
             }
         }
-    }
-    init(_ b: [UInt8]) { self.init(b[...]) }
-
-    func varint(_ f: Int) -> UInt64? { varints[f] }
-    func bytes(_ f: Int) -> ArraySlice<UInt8>? { blobs[f] }
-    func string(_ f: Int) -> String? { blobs[f].flatMap { String(bytes: $0, encoding: .utf8) } }
-    /// google.protobuf.Timestamp { 1: seconds, 2: nanos }
-    func timestamp(_ f: Int) -> Double? {
-        guard let t = bytes(f).map(PB.init), let s = t.varint(1) else { return nil }
-        return Double(s) + Double(t.varint(2) ?? 0) / 1e9
     }
 }

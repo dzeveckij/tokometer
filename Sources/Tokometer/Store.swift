@@ -1,3 +1,5 @@
+import AppKit
+import CoreServices
 import Foundation
 import Observation
 
@@ -46,12 +48,33 @@ struct ModelStats: Identifiable {
     var change: Double? { usual.map { recent / $0 - 1 } }
 }
 
+/// Queue-confined live FSEvents state for `Store`. Only touched on `Store.queue`.
+private final class WatchState: @unchecked Sendable {
+    var stream: FSEventStreamRef?
+    var watchedRoots: [String] = []
+    var dirtyPaths = Set<String>()
+    var needsFullScan = false
+    var lastFullScan: Double = 0
+    var cacheDirty = false
+    var lastSave: Double = 0
+    var scanInFlight = false
+}
+
 @MainActor @Observable
 final class Store {
-    private(set) var samples: [Sample] = []
-    private(set) var history = History()
+    private(set) var samples: [Sample] = [] {
+        didSet { dataRevision &+= 1 }
+    }
+    private(set) var history = History() {
+        didSet {
+            historyRevision &+= 1
+            dataRevision &+= 1
+        }
+    }
     private(set) var scanning = false
     private(set) var importingHistory = false
+    /// Bumped at most once per minute so rolling windows & 30-min bar expiry stay fresh without 5s churn.
+    private(set) var clockMinute: Int = Int(Date().timeIntervalSince1970 / 60)
 
     var window: StatsWindow = StatsWindow(rawValue: UserDefaults.standard.string(forKey: "window") ?? "") ?? .day {
         didSet { UserDefaults.standard.set(window.rawValue, forKey: "window") }
@@ -75,19 +98,66 @@ final class Store {
 
     @ObservationIgnored nonisolated private let scanner = Scanner()
     @ObservationIgnored nonisolated private let queue = DispatchQueue(label: "tokometer.scan", qos: .utility)
+    @ObservationIgnored nonisolated private let watch = WatchState()
     @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var terminateObserver: NSObjectProtocol?
+
+    deinit {
+        timer?.invalidate()
+        if let obs = terminateObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        let w = watch
+        queue.async {
+            if let stream = w.stream {
+                FSEventStreamStop(stream)
+                FSEventStreamInvalidate(stream)
+                FSEventStreamRelease(stream)
+                w.stream = nil
+            }
+        }
+    }
+
+    // Memoization caches (MainActor-only)
+    @ObservationIgnored private var dataRevision: UInt64 = 0
+    @ObservationIgnored private var historyRevision: UInt64 = 0
+    @ObservationIgnored private var cachedUsualRev: UInt64 = .max
+    @ObservationIgnored private var cachedUsualDay: String = ""
+    @ObservationIgnored private var cachedUsual: [String: Double] = [:]
+    @ObservationIgnored private var cachedStatsKey: (UInt64, StatsWindow, Int)?
+    @ObservationIgnored private var cachedStats: [ModelStats] = []
+
+    nonisolated private static let fullScanInterval: TimeInterval = 120
+    nonisolated private static let saveDebounceInterval: TimeInterval = 30
 
     func start() {
         scanning = true
-        queue.async { [scanner] in
-            scanner.load()
-            let initial = scanner.cache.samples, history = scanner.history
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.scanner.load()
+            let initial = self.scanner.cache.samples, history = self.scanner.history
             DispatchQueue.main.async { self.samples = initial; self.history = history }
-            self.runScan()
+            self.startFSEventsIfNeeded()
+            self.runScan(forceFull: true, initial: true)
             self.backfillIfNeeded()
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+        let t = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
+        t.tolerance = 1.0
+        timer = t
+
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.queue.sync {
+                self.stopFSEvents()
+                if self.watch.cacheDirty {
+                    self.scanner.save()
+                    self.watch.cacheDirty = false
+                }
+            }
         }
     }
 
@@ -100,9 +170,94 @@ final class Store {
     }
 
     func refresh() {
-        guard !scanning else { return }
-        scanning = true
-        queue.async { self.runScan() }
+        queue.async { [weak self] in
+            self?.runScan(forceFull: true, initial: false)
+        }
+    }
+
+    private func tick() {
+        let now = Date().timeIntervalSince1970
+        let minute = Int(now / 60)
+        if minute != clockMinute {
+            clockMinute = minute
+            let cutoff = now - scanner.lookback
+            if samples.contains(where: { $0.end < cutoff }) {
+                samples.removeAll { $0.end < cutoff }
+            }
+        }
+        queue.async { [weak self] in
+            self?.runScan(forceFull: false, initial: false)
+        }
+    }
+
+    // MARK: FSEvents (scan queue only)
+
+    nonisolated private func startFSEventsIfNeeded() {
+        let roots = scanner.watchedRootPaths()
+        guard roots != watch.watchedRoots else { return }
+        stopFSEvents()
+        watch.watchedRoots = roots
+        guard !roots.isEmpty else { return }
+
+        var ctx = FSEventStreamContext(
+            version: 0,
+            info: Unmanaged.passUnretained(watch).toOpaque(),
+            retain: { ptr in
+                guard let ptr else { return nil }
+                _ = Unmanaged<WatchState>.fromOpaque(ptr).retain()
+                return ptr
+            },
+            release: { ptr in
+                guard let ptr else { return }
+                Unmanaged<WatchState>.fromOpaque(ptr).release()
+            },
+            copyDescription: nil
+        )
+        let flags = FSEventStreamCreateFlags(
+            kFSEventStreamCreateFlagUseCFTypes |
+            kFSEventStreamCreateFlagFileEvents |
+            kFSEventStreamCreateFlagNoDefer
+        )
+        guard let stream = FSEventStreamCreate(
+            nil,
+            { _, info, numEvents, eventPaths, eventFlags, _ in
+                guard let info else { return }
+                let state = Unmanaged<WatchState>.fromOpaque(info).takeUnretainedValue()
+                let paths = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue() as? [String] ?? []
+                let rescanMask = FSEventStreamEventFlags(
+                    kFSEventStreamEventFlagMustScanSubDirs |
+                    kFSEventStreamEventFlagUserDropped |
+                    kFSEventStreamEventFlagKernelDropped |
+                    kFSEventStreamEventFlagRootChanged |
+                    kFSEventStreamEventFlagMount |
+                    kFSEventStreamEventFlagUnmount
+                )
+                for i in 0..<min(numEvents, paths.count) {
+                    if (eventFlags[i] & rescanMask) != 0 {
+                        state.needsFullScan = true
+                    } else {
+                        state.dirtyPaths.insert(paths[i])
+                    }
+                }
+            },
+            &ctx,
+            roots as CFArray,
+            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+            0.5,
+            flags
+        ) else { return }
+
+        FSEventStreamSetDispatchQueue(stream, queue)
+        FSEventStreamStart(stream)
+        watch.stream = stream
+    }
+
+    nonisolated private func stopFSEvents() {
+        guard let stream = watch.stream else { return }
+        FSEventStreamStop(stream)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
+        watch.stream = nil
     }
 
     /// Runs on the scan queue, so it never overlaps a scan.
@@ -114,21 +269,82 @@ final class Store {
         DispatchQueue.main.async { self.history = history; self.importingHistory = false }
     }
 
-    nonisolated private func runScan() {
-        let new = scanner.scan()
-        if !new.isEmpty { scanner.save() }
-        let history = scanner.history
+    nonisolated private func runScan(forceFull: Bool, initial: Bool) {
+        guard !watch.scanInFlight else { return }
+        watch.scanInFlight = true
+        defer { watch.scanInFlight = false }
+
+        let now = Date().timeIntervalSince1970
+        let doFull = forceFull
+            || watch.stream == nil
+            || watch.needsFullScan
+            || (now - watch.lastFullScan >= Store.fullScanInterval)
+
+        let dirty: Set<String>?
+        if doFull {
+            watch.dirtyPaths.removeAll(keepingCapacity: true)
+            watch.needsFullScan = false
+            watch.lastFullScan = now
+            startFSEventsIfNeeded()
+            dirty = nil
+        } else {
+            if watch.dirtyPaths.isEmpty && !scanner.hasPendingClaude {
+                if watch.cacheDirty && (now - watch.lastSave >= Store.saveDebounceInterval) {
+                    scanner.save()
+                    watch.cacheDirty = false
+                    watch.lastSave = now
+                }
+                return
+            }
+            dirty = watch.dirtyPaths
+            watch.dirtyPaths.removeAll(keepingCapacity: true)
+        }
+
+        let new = scanner.scan(dirtyPaths: dirty)
+        if !new.isEmpty {
+            watch.cacheDirty = true
+        }
+        if watch.cacheDirty && (initial || now - watch.lastSave >= Store.saveDebounceInterval) {
+            scanner.save()
+            watch.cacheDirty = false
+            watch.lastSave = now
+        }
+
+        guard !new.isEmpty || initial else { return }
+        let history = new.isEmpty ? nil : scanner.history
         DispatchQueue.main.async {
-            let cutoff = Date().timeIntervalSince1970 - self.scanner.lookback
-            self.samples.removeAll { $0.end < cutoff }
-            if !new.isEmpty { self.samples.append(contentsOf: new); self.history = history }
-            self.scanning = false
+            if !new.isEmpty {
+                let cutoff = Date().timeIntervalSince1970 - self.scanner.lookback
+                if self.samples.contains(where: { $0.end < cutoff }) {
+                    self.samples.removeAll { $0.end < cutoff }
+                }
+                self.samples.append(contentsOf: new)
+                if let history { self.history = history }
+            }
+            if initial { self.scanning = false }
         }
     }
 
     // MARK: Derived
 
     var stats: [ModelStats] {
+        // Touch observable properties so SwiftUI tracks dependencies accurately.
+        let _ = samples.count
+        let _ = history.updatedAt
+        let currentWindow = window
+        let minute = clockMinute
+        let cacheKey = (dataRevision, currentWindow, minute)
+        if let existing = cachedStatsKey, existing == cacheKey {
+            return cachedStats
+        }
+
+        let result = computeStats(window: currentWindow)
+        cachedStatsKey = cacheKey
+        cachedStats = result
+        return result
+    }
+
+    private func computeStats(window: StatsWindow) -> [ModelStats] {
         let usual = usualSpeeds()
         let byKey = Dictionary(grouping: samples, by: \.key).mapValues { $0.sorted { $0.end < $1.end } }
 
@@ -145,7 +361,7 @@ final class Store {
                 return ModelStats(
                     key: key, source: parts.source, model: parts.model, tier: parts.tier,
                     requested: Store.mostCommon(perDay.compactMap(\.requested).reduce(into: [:]) { $0.merge($1, uniquingKeysWith: +) }),
-                    recent: recent, median: Store.median(tps), p90: Store.p90(tps),
+                    recent: recent, median: Store.medianOfSorted(tps), p90: Store.p90(tps),
                     count: perDay.reduce(0) { $0 + $1.count },
                     tokens: perDay.reduce(0) { $0 + $1.tokens },
                     lastSeen: byKey[key]?.last?.end ?? lastDayEnd(key, dayKeys),
@@ -164,7 +380,7 @@ final class Store {
                 key: key, source: first.source, model: first.model, tier: first.tier,
                 requested: Store.mostCommon(sorted.compactMap(\.requested).reduce(into: [:]) { $0[$1, default: 0] += 1 }),
                 recent: Store.median(sorted.suffix(5).map(\.tps)),
-                median: Store.median(tps), p90: Store.p90(tps),
+                median: Store.medianOfSorted(tps), p90: Store.p90(tps),
                 count: sorted.count,
                 tokens: sorted.reduce(0) { $0 + $1.tokens },
                 lastSeen: sorted.last!.end,
@@ -175,12 +391,23 @@ final class Store {
     }
 
     /// Median speed per model over the last 7 days of history, once there's enough to trust.
+    /// Cached per `(historyRevision, today)` so 5s ticks and UI renders don't recompute it.
     private func usualSpeeds() -> [String: Double] {
+        // Always read an observable history property so callers like `barStats` stay subscribed on cache hits.
+        let _ = history.updatedAt
+        let today = History.day(Date().timeIntervalSince1970)
+        if cachedUsualRev == historyRevision, cachedUsualDay == today {
+            return cachedUsual
+        }
         var values: [String: [Double]] = [:]
         for d in History.lastDays(7) {
             for (key, stat) in history.days[d] ?? [:] { values[key, default: []] += stat.values.map(Double.init) }
         }
-        return values.filter { $0.value.count >= 20 }.mapValues { Store.median($0) }
+        let computed = values.filter { $0.value.count >= 20 }.mapValues { Store.median($0) }
+        cachedUsualRev = historyRevision
+        cachedUsualDay = today
+        cachedUsual = computed
+        return computed
     }
 
     /// For a model only in history: end of the last day it was seen.
@@ -189,15 +416,27 @@ final class Store {
         return Date().timeIntervalSince1970 - Double(dayKeys.count - 1 - i) * 86400
     }
 
-
     /// The model shown in the menu bar: pinned one, else whichever responded last.
     /// nil once nothing has run for a while, so the bar doesn't show a stale speed.
     var barStats: (name: String, tps: Double, change: Double?)? {
+        let _ = clockMinute
         let key = pinned ?? samples.max { $0.end < $1.end }?.key
         guard let key else { return nil }
-        let list = samples.filter { $0.key == key }.sorted { $0.end < $1.end }.suffix(5)
-        guard let last = list.last, Date().timeIntervalSince1970 - last.end < 30 * 60 else { return nil }
-        let tps = Store.median(list.map(\.tps))
+        // Find the 5 most recent samples for `key` in a single O(N) pass (no full-array filter+sort).
+        var top5: [Sample] = []
+        top5.reserveCapacity(6)
+        for s in samples where s.key == key {
+            if top5.count < 5 {
+                top5.append(s)
+                if top5.count == 5 { top5.sort { $0.end < $1.end } }
+            } else if s.end > top5[0].end {
+                top5[0] = s
+                top5.sort { $0.end < $1.end }
+            }
+        }
+        if top5.count < 5 { top5.sort { $0.end < $1.end } }
+        guard let last = top5.last, Date().timeIntervalSince1970 - last.end < 30 * 60 else { return nil }
+        let tps = Store.median(top5.map(\.tps))
         return (displayName(last.model, tier: last.tier), tps, usualSpeeds()[key].map { tps / $0 - 1 })
     }
 
@@ -209,9 +448,13 @@ final class Store {
         sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.9))]
     }
 
+    nonisolated static func medianOfSorted(_ s: [Double]) -> Double {
+        guard !s.isEmpty else { return 0 }
+        return s.count % 2 == 1 ? s[s.count / 2] : (s[s.count / 2 - 1] + s[s.count / 2]) / 2
+    }
+
     nonisolated static func median(_ v: [Double]) -> Double {
         guard !v.isEmpty else { return 0 }
-        let s = v.sorted()
-        return s.count % 2 == 1 ? s[s.count / 2] : (s[s.count / 2 - 1] + s[s.count / 2]) / 2
+        return medianOfSorted(v.sorted())
     }
 }

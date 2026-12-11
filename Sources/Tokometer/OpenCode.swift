@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -10,57 +11,109 @@ import SQLite3
 ///   tokens { output (text + tool calls), reasoning }, model { id, providerID, variant }
 ///   (older: modelID / providerID at the top level).
 extension Scanner {
-    func scanOpenCode(cutoff: Date, _ out: inout [Sample]) {
-        let fm = FileManager.default
+    func resolvedOpenCodeDir() -> URL {
         let base = ProcessInfo.processInfo.environment["XDG_DATA_HOME"].map { URL(fileURLWithPath: $0) }
             ?? home.appendingPathComponent(".local/share")
-        let dir = openCodeDir ?? base.appendingPathComponent("opencode")
+        return openCodeDir ?? base.appendingPathComponent("opencode")
+    }
+
+    func scanOpenCode(cutoff: Date, seenKeys: inout Set<String>?, now: Double, _ out: inout [Sample]) {
+        let dir = resolvedOpenCodeDir()
+        let dirPath = dir.path
+        let cutoffUnix = cutoff.timeIntervalSince1970
 
         // SQLite (v1.2+ and v2). Channel builds use opencode-<channel>.db.
-        for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
-        where name.hasPrefix("opencode") && name.hasSuffix(".db") {
-            let path = dir.appendingPathComponent(name).path
-            let stamp = [path, path + "-wal"].compactMap {
-                (try? fm.attributesOfItem(atPath: $0)[.modificationDate] as? Date)?.timeIntervalSince1970
-            }.max() ?? 0
-            if stamp < cutoff.timeIntervalSince1970 { cache.files[path] = nil; continue }
-            var st = cache.files[path] ?? FileState()
-            if st.stamp == stamp { continue }
-            if readOpenCodeDB(path: path, &st, &out) { st.stamp = stamp }
-            cache.files[path] = st
+        if let dp = opendir(dirPath) {
+            defer { closedir(dp) }
+            var dbNames: [String] = []
+            var walNames = Set<String>()
+            while let ent = readdir(dp) {
+                let namePtr = withUnsafePointer(to: &ent.pointee.d_name) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { $0 }
+                }
+                if namePtr[0] == 0x2E { continue }
+                let name = String(cString: namePtr)
+                if name.hasPrefix("opencode") && name.hasSuffix(".db") {
+                    dbNames.append(name)
+                } else if name.hasPrefix("opencode") && name.hasSuffix(".db-wal") {
+                    walNames.insert(name)
+                }
+            }
+            for name in dbNames {
+                let path = dirPath + "/" + name
+                var stamp = fastMtime(path) ?? 0
+                let walName = name + "-wal"
+                if walNames.contains(walName), let wm = fastMtime(dirPath + "/" + walName), wm > stamp {
+                    stamp = wm
+                }
+                if stamp < cutoffUnix { cache.files[path] = nil; continue }
+                seenKeys?.insert(path)
+                var st = cache.files[path] ?? FileState()
+                if st.stamp == stamp { continue }
+                if readOpenCodeDB(path: path, now: now, &st, &out) { st.stamp = stamp }
+                cache.files[path] = st
+            }
         }
 
         // Older JSON storage: one file per message.
-        let messages = dir.appendingPathComponent("storage/message")
-        guard let en = fm.enumerator(at: messages, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-                                     options: [.skipsHiddenFiles]) else { return }
-        for case let url as URL in en where url.pathExtension == "json" {
-            guard let v = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-                  let size = v.fileSize.map(UInt64.init), let mtime = v.contentModificationDate else { continue }
-            let key = url.path
-            if mtime < cutoff { cache.files[key] = nil; continue }
-            if cache.files[key]?.size == size, cache.files[key]?.stamp == mtime.timeIntervalSince1970 { continue }
+        let messagesPath = dir.appendingPathComponent("storage/message").path
+        fastWalkFiles(root: messagesPath, matchName: { $0.hasSuffix(".json") }) { file in
+            let key = file.path
+            if file.mtime < cutoffUnix { cache.files[key] = nil; return }
+            seenKeys?.insert(key)
+            if cache.files[key]?.size == file.size, cache.files[key]?.stamp == file.mtime { return }
+            scanOpenCodeJSONFile(path: key, size: file.size, mtime: file.mtime, now: now, &out)
+        }
+    }
+
+    func scanOpenCode(cutoff: Date, _ out: inout [Sample]) {
+        var ignored: Set<String>? = nil
+        scanOpenCode(cutoff: cutoff, seenKeys: &ignored, now: Date().timeIntervalSince1970, &out)
+    }
+
+    func scanOpenCodePaths(dbPaths: Set<String>, jsonPaths: Set<String>, cutoff: Date, now: Double, _ out: inout [Sample]) {
+        let cutoffUnix = cutoff.timeIntervalSince1970
+        for path in dbPaths.sorted() {
+            var stamp = fastMtime(path) ?? 0
+            if let wm = fastMtime(path + "-wal"), wm > stamp { stamp = wm }
+            if stamp == 0 || stamp < cutoffUnix { cache.files[path] = nil; continue }
+            var st = cache.files[path] ?? FileState()
+            if st.stamp == stamp { continue }
+            if readOpenCodeDB(path: path, now: now, &st, &out) { st.stamp = stamp }
+            cache.files[path] = st
+        }
+        for path in jsonPaths.sorted() {
+            guard let info = fastStat(path) else { cache.files[path] = nil; continue }
+            if info.mtime < cutoffUnix { cache.files[path] = nil; continue }
+            if cache.files[path]?.size == info.size, cache.files[path]?.stamp == info.mtime { continue }
+            scanOpenCodeJSONFile(path: path, size: info.size, mtime: info.mtime, now: now, &out)
+        }
+    }
+
+    private func scanOpenCodeJSONFile(path: String, size: UInt64, mtime: Double, now: Double, _ out: inout [Sample]) {
+        autoreleasepool {
             var st = FileState()
             st.size = size
+            let url = URL(fileURLWithPath: path)
             if let data = try? Data(contentsOf: url),
                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                obj["role"] as? String == "assistant" {
                 let id = obj["id"] as? String ?? url.deletingPathExtension().lastPathComponent
                 if let s = Scanner.openCodeSample(obj) {
-                    add(s, id: "opencode:" + id, &out)
-                    st.stamp = mtime.timeIntervalSince1970
+                    add(s, id: "opencode:" + id, now: now, &out)
+                    st.stamp = mtime
                 }
                 // Not finished yet: leave stamp unset so the file is read again when it changes.
             } else {
-                st.stamp = mtime.timeIntervalSince1970   // not an assistant message; skip until it changes
+                st.stamp = mtime   // not an assistant message; skip until it changes
             }
-            cache.files[key] = st
+            cache.files[path] = st
         }
     }
 
     /// Reads assistant messages updated since the last read. Returns false if the DB couldn't be
     /// read (retried next scan).
-    private func readOpenCodeDB(path: String, _ st: inout FileState, _ out: inout [Sample]) -> Bool {
+    private func readOpenCodeDB(path: String, now: Double, _ st: inout FileState, _ out: inout [Sample]) -> Bool {
         var db: OpaquePointer?
         guard sqlite3_open_v2("file:\(path)?mode=ro", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK
         else { sqlite3_close(db); return false }
@@ -85,13 +138,15 @@ extension Scanner {
         // finish, so reading everything updated after the newest row seen picks each up once done.
         var newest = st.openCodeUpdated ?? 0
         let ok = query(db, sql, bind: newest) { stmt in
-            newest = max(newest, sqlite3_column_int64(stmt, 1))
-            guard let idC = sqlite3_column_text(stmt, 0), let raw = sqlite3_column_blob(stmt, 2) else { return }
-            let data = Data(bytes: raw, count: Int(sqlite3_column_bytes(stmt, 2)))
-            guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  (obj["role"] as? String ?? "assistant") == "assistant",
-                  let s = Scanner.openCodeSample(obj) else { return }
-            add(s, id: "opencode:" + String(cString: idC), &out)
+            autoreleasepool {
+                newest = max(newest, sqlite3_column_int64(stmt, 1))
+                guard let idC = sqlite3_column_text(stmt, 0), let raw = sqlite3_column_blob(stmt, 2) else { return }
+                let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: raw), count: Int(sqlite3_column_bytes(stmt, 2)), deallocator: .none)
+                guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      (obj["role"] as? String ?? "assistant") == "assistant",
+                      let s = Scanner.openCodeSample(obj) else { return }
+                add(s, id: "opencode:" + String(cString: idC), now: now, &out)
+            }
         }
         if ok { st.openCodeUpdated = newest }
         return ok

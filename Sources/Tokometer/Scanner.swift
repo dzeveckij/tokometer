@@ -52,14 +52,18 @@ struct ScanCache: Codable {
 
 /// Only touched from Store's serial scan queue.
 final class Scanner: @unchecked Sendable {
-    let home = FileManager.default.homeDirectoryForCurrentUser
+    /// Settable so tests can point Claude/Codex roots at a temporary directory.
+    var home = FileManager.default.homeDirectoryForCurrentUser
     var cache = ScanCache()
     var history = History()
     private var codexDefaultTier: String?
+    private var codexConfigMtime: Double?
     /// True until the first scan after starting without a usable cache.
     private var freshScan = true
     /// Individual responses kept; log files untouched for longer are skipped entirely.
     let lookback: TimeInterval
+    /// True for throwaway one-shot scans (backfill, `--dump`) that don't persist `cache.files`/`cache.samples`/`history`.
+    let ephemeral: Bool
     /// OpenCode data directory; defaults to $XDG_DATA_HOME/opencode or ~/.local/share/opencode.
     var openCodeDir: URL?
     /// Grok Build home; defaults to $GROK_HOME or ~/.grok.
@@ -72,8 +76,9 @@ final class Scanner: @unchecked Sendable {
     /// Antigravity roots; default ~/.gemini and ~/.t3/userdata/providers/antigravity.
     var antigravityRoots: (gemini: URL, t3: URL)?
 
-    init(lookback: TimeInterval = 86400) {
+    init(lookback: TimeInterval = 86400, ephemeral: Bool = false) {
         self.lookback = lookback
+        self.ephemeral = ephemeral
     }
 
     private var supportDir: URL {
@@ -85,6 +90,30 @@ final class Scanner: @unchecked Sendable {
     private var cacheURL: URL { supportDir.appendingPathComponent("cache.json") }
     /// Separate from the cache so a cache rebuild never loses history.
     private var historyURL: URL { supportDir.appendingPathComponent("history.json") }
+
+    var hasPendingClaude: Bool {
+        cache.files.values.contains { $0.pending != nil }
+    }
+
+    /// Root directories to watch with FSEvents for live incremental scanning.
+    func watchedRootPaths() -> [String] {
+        let gemini = antigravityRoots?.gemini ?? home.appendingPathComponent(".gemini")
+        let t3 = antigravityRoots?.t3 ?? home.appendingPathComponent(".t3/userdata/providers/antigravity")
+        var candidates: [String] = [
+            home.appendingPathComponent(".claude/projects").path,
+            home.appendingPathComponent(".codex").path,
+            resolvedGrokSessionsDir().path,
+            resolvedCopilotSessionsDir().path,
+            resolvedOpenCodeDir().path,
+            gemini.path,
+            t3.path,
+        ]
+        for (dir, _) in resolvedPiAgentDirs() {
+            candidates.append(dir.appendingPathComponent("sessions").path)
+        }
+        let fm = FileManager.default
+        return Array(Set(candidates.filter { fm.fileExists(atPath: $0) })).sorted()
+    }
 
     func load() {
         let savedHistory = (try? Data(contentsOf: historyURL))
@@ -119,7 +148,7 @@ final class Scanner: @unchecked Sendable {
     /// empty on first launch. Only daily summaries are kept; the logs aren't read again.
     func backfill() {
         guard needsBackfill else { return }
-        let older = Scanner(lookback: Double(History.keepDays) * 86400)
+        let older = Scanner(lookback: Double(History.keepDays) * 86400, ephemeral: true)
         older.antigravityRoots = antigravityRoots
         older.copilotHome = copilotHome
         if !history.backfilled {
@@ -151,6 +180,23 @@ final class Scanner: @unchecked Sendable {
         let cutoff = Date().timeIntervalSince1970 - lookback
         cache.samples.removeAll { $0.end < cutoff }
         cache.seen = cache.seen.filter { $0.value >= cutoff }
+
+        // Keep persisted recentTs compact so cache.json stays small without losing active parent lookups.
+        for key in cache.files.keys {
+            if let count = cache.files[key]?.recentTs.count, count > 64 {
+                Scanner.pruneRecentTs(&cache.files[key]!.recentTs, keep: 64)
+            }
+        }
+        // Evict stale Codex threadTiers no longer referenced by any active session file.
+        var activeThreads = Set<String>()
+        for st in cache.files.values {
+            if let id = st.threadId { activeThreads.insert(id) }
+            if let parent = st.parentThread { activeThreads.insert(parent) }
+        }
+        if cache.threadTiers.count > activeThreads.count {
+            cache.threadTiers = cache.threadTiers.filter { activeThreads.contains($0.key) }
+        }
+
         if let data = try? JSONEncoder().encode(cache) { try? data.write(to: cacheURL, options: .atomic) }
         saveHistory()
     }
@@ -160,119 +206,415 @@ final class Scanner: @unchecked Sendable {
         if let data = try? JSONEncoder().encode(history) { try? data.write(to: historyURL, options: .atomic) }
     }
 
-    /// Scans all known log roots, returns newly found samples.
-    func scan() -> [Sample] {
+    private struct StreamJob {
+        let path: String
+        let key: String
+        let source: Source
+        let size: UInt64
+        let state: FileState
+    }
+
+    private struct StreamResult {
+        var state: FileState
+        var items: [(Sample, String?)]
+        var threadTiers: [(String, String)]
+    }
+
+    /// Scans all known log roots (or only `dirtyPaths` when driven by FSEvents), returns newly found samples.
+    func scan(dirtyPaths: Set<String>? = nil) -> [Sample] {
+        let now = Date().timeIntervalSince1970
+        let cutoff = Date(timeIntervalSince1970: now - lookback)
+        let cutoffUnix = cutoff.timeIntervalSince1970
+
+        if let dirty = dirtyPaths {
+            return scanDirty(dirty, cutoff: cutoff, cutoffUnix: cutoffUnix, now: now)
+        }
+
         var out: [Sample] = []
-        let cutoff = Date().addingTimeInterval(-lookback)
         codexDefaultTier = readCodexDefaultTier()
-        let roots: [(URL, Source)] = [
-            (home.appendingPathComponent(".claude/projects"), .claude),
-            (home.appendingPathComponent(".codex/sessions"), .codex),
-            (home.appendingPathComponent(".codex/archived_sessions"), .codex),
+
+        var seenKeys: Set<String>? = ephemeral ? nil : Set<String>()
+        var streamJobs: [StreamJob] = []
+        /// Codex keys by file name: a session found in both sessions/ and archived_sessions/ is read once.
+        var claimedKeys = Set<String>()
+        var staleKeys: [String] = []
+
+        let roots: [(String, Source)] = [
+            (home.appendingPathComponent(".claude/projects").path, .claude),
+            (home.appendingPathComponent(".codex/sessions").path, .codex),
+            (home.appendingPathComponent(".codex/archived_sessions").path, .codex),
         ]
         for (root, source) in roots {
-            guard let en = FileManager.default.enumerator(
-                at: root, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-                options: [.skipsHiddenFiles]) else { continue }
-            for case let url as URL in en where url.pathExtension == "jsonl" {
-                guard let v = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-                      let size = v.fileSize.map(UInt64.init), let mtime = v.contentModificationDate else { continue }
+            fastWalkFiles(root: root, matchName: { $0.hasSuffix(".jsonl") }) { file in
                 // Codex moves sessions into archived_sessions; key by filename so we don't double count.
-                let key = source == .codex ? "codex/" + url.lastPathComponent : url.path
-                if mtime < cutoff { cache.files[key] = nil; continue }
+                let key = source == .codex ? "codex/" + file.name : file.path
+                if file.mtime < cutoffUnix {
+                    staleKeys.append(key)   // dropped below unless another copy of it is still live
+                    return
+                }
+                guard claimedKeys.insert(key).inserted else { return }
+                seenKeys?.insert(key)
                 var st: FileState
                 if let existing = cache.files[key] {
                     st = existing
-                    if existing.size == size {
-                        flushIdleClaude(&st, &out)
-                        cache.files[key] = st
-                        continue
+                    if existing.size == file.size {
+                        if existing.pending != nil {
+                            flushIdleClaude(&st, now: now, &out)
+                            cache.files[key] = st
+                        }
+                        return
                     }
-                    if size < st.offset { st = FileState() } // truncated / rewritten
+                    if file.size < st.offset { st = FileState() } // truncated / rewritten
                 } else {
                     st = FileState()
                 }
-                st.size = size
-                st.offset = forEachLine(path: url.path, from: st.offset) { line in
-                    switch source {
-                    case .codex: handleCodex(line, &st, &out)
-                    case .claude: handleClaude(line, &st, &out)
-                    case .copilot, .antigravity, .opencode, .grok, .pi, .omp: break
+                st.size = file.size
+                streamJobs.append(StreamJob(path: file.path, key: key, source: source, size: file.size, state: st))
+            }
+        }
+
+        for key in staleKeys where !claimedKeys.contains(key) { cache.files[key] = nil }
+        processStreamJobs(streamJobs, now: now, &out)
+
+        // Sub-agent responses whose parent's tier wasn't known yet when they were read.
+        resolveCodexParentTiers(&out)
+
+        scanAntigravity(cutoff: cutoff, seenKeys: &seenKeys, &out)
+        scanOpenCode(cutoff: cutoff, seenKeys: &seenKeys, now: now, &out)
+        scanGrok(cutoff: cutoff, seenKeys: &seenKeys, now: now, &out)
+        scanPiAgents(cutoff: cutoff, seenKeys: &seenKeys, now: now, &out)
+        scanCopilot(cutoff: cutoff, seenKeys: &seenKeys, now: now, &out)
+
+        // Evict cache.files entries for files that were deleted from disk.
+        if let seen = seenKeys {
+            cache.files = cache.files.filter { seen.contains($0.key) }
+        }
+
+        finishScan(out, now: now)
+        return out
+    }
+
+    /// Incremental scan touching ONLY paths flagged by FSEvents plus any idle pending Claude responses.
+    private func scanDirty(_ dirty: Set<String>, cutoff: Date, cutoffUnix: Double, now: Double) -> [Sample] {
+        var out: [Sample] = []
+        if dirty.isEmpty && !hasPendingClaude {
+            return out
+        }
+
+        struct RootMatcher {
+            let canonical: String
+            let resolved: String
+            init(_ url: URL) {
+                let c = url.standardizedFileURL.path + "/"
+                let r = url.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+                self.canonical = c
+                self.resolved = r
+            }
+            func match(_ path: String) -> String? {
+                if path.hasPrefix(canonical) { return path }
+                if resolved != canonical, path.hasPrefix(resolved) {
+                    return canonical + path.dropFirst(resolved.count)
+                }
+                return nil
+            }
+            /// `match`, but nil for paths under a hidden file or directory, which full scans skip too.
+            func matchVisible(_ path: String) -> String? {
+                guard let p = match(path) else { return nil }
+                let rel = p.dropFirst(canonical.count)
+                return rel.hasPrefix(".") || rel.contains("/.") ? nil : p
+            }
+            /// Path components below the root.
+            func depth(_ path: String) -> Int {
+                path.dropFirst(canonical.count).split(separator: "/").count
+            }
+        }
+
+        let claudeRoot = RootMatcher(home.appendingPathComponent(".claude/projects"))
+        let codexSessionsRoot = RootMatcher(home.appendingPathComponent(".codex/sessions"))
+        let codexArchivedRoot = RootMatcher(home.appendingPathComponent(".codex/archived_sessions"))
+        let codexConfigURL = home.appendingPathComponent(".codex/config.toml")
+        let codexConfigPath = codexConfigURL.standardizedFileURL.path
+        let codexConfigResolved = codexConfigURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let grokRoot = RootMatcher(resolvedGrokSessionsDir())
+        let copilotRoot = RootMatcher(resolvedCopilotSessionsDir())
+        let openCodeURL = resolvedOpenCodeDir()
+        let openCodeDirPath = openCodeURL.standardizedFileURL.path
+        let openCodeRoot = RootMatcher(openCodeURL)
+        let openCodeMsgPrefix = openCodeDirPath + "/storage/message/"
+        let piRoots = resolvedPiAgentDirs().map { (RootMatcher($0.0.appendingPathComponent("sessions")), $0.1) }
+        let geminiRoot = RootMatcher(antigravityRoots?.gemini ?? home.appendingPathComponent(".gemini"))
+        let t3Root = RootMatcher(antigravityRoots?.t3 ?? home.appendingPathComponent(".t3/userdata/providers/antigravity"))
+
+        var streamJobs: [StreamJob] = []
+        var touchedStreamKeys = Set<String>()
+        var goneStreamKeys: [String] = []
+        var agyDBs = Set<String>()
+        var openCodeDBs = Set<String>()
+        var openCodeJSONs = Set<String>()
+        var grokFiles = Set<String>()
+        var copilotFiles = Set<String>()
+        var piEntries: [(String, Source)] = []
+        var piSeen = Set<String>()
+
+        if dirty.contains(codexConfigPath) || dirty.contains(codexConfigResolved) {
+            codexDefaultTier = readCodexDefaultTier()
+        }
+
+        func stripSQLiteSidecar(_ path: String) -> String? {
+            if path.hasSuffix(".db") { return path }
+            if path.hasSuffix(".db-wal") || path.hasSuffix(".db-shm") { return String(path.dropLast(4)) }
+            return nil
+        }
+
+        for rawPath in dirty {
+            if let path = claudeRoot.matchVisible(rawPath), path.hasSuffix(".jsonl") {
+                enqueueStreamPath(path, key: path, source: .claude, cutoffUnix: cutoffUnix, now: now,
+                                  &touchedStreamKeys, &goneStreamKeys, &streamJobs, &out)
+            } else if let path = codexSessionsRoot.matchVisible(rawPath) ?? codexArchivedRoot.matchVisible(rawPath),
+                      path.hasSuffix(".jsonl") {
+                let name = (path as NSString).lastPathComponent
+                enqueueStreamPath(path, key: "codex/" + name, source: .codex, cutoffUnix: cutoffUnix, now: now,
+                                  &touchedStreamKeys, &goneStreamKeys, &streamJobs, &out)
+            } else if let path = geminiRoot.match(rawPath), let dbPath = stripSQLiteSidecar(path) {
+                // Match only <gemini>/antigravity*/conversations/<file>.db (same rule as antigravityConversationDirs).
+                let rel = dbPath.dropFirst(geminiRoot.canonical.count)
+                let parts = rel.split(separator: "/")
+                if parts.count == 3, parts[0].hasPrefix("antigravity"), parts[1] == "conversations" {
+                    agyDBs.insert(dbPath)
+                }
+            } else if let path = t3Root.match(rawPath), let dbPath = stripSQLiteSidecar(path) {
+                // Match <t3>/<id>/<variant>/conversations/<file>.db (same rule as antigravityConversationDirs).
+                let rel = dbPath.dropFirst(t3Root.canonical.count)
+                let parts = rel.split(separator: "/")
+                if parts.count == 4, parts[2] == "conversations" {
+                    agyDBs.insert(dbPath)
+                }
+            } else if let path = openCodeRoot.match(rawPath) {
+                if path.hasPrefix(openCodeMsgPrefix), path.hasSuffix(".json"), openCodeRoot.matchVisible(path) != nil {
+                    openCodeJSONs.insert(path)
+                } else if (path as NSString).deletingLastPathComponent == openCodeDirPath,
+                          let dbPath = stripSQLiteSidecar(path),
+                          (dbPath as NSString).lastPathComponent.hasPrefix("opencode") {
+                    openCodeDBs.insert(dbPath)
+                }
+            } else if let path = grokRoot.matchVisible(rawPath), path.hasSuffix("/updates.jsonl") {
+                grokFiles.insert(path)
+            } else if let path = copilotRoot.match(rawPath), path.hasSuffix("/events.jsonl"), copilotRoot.depth(path) == 2 {
+                // Only <session-state>/<id>/events.jsonl, the one file per session full scans read.
+                copilotFiles.insert(path)
+            } else if rawPath.hasSuffix(".jsonl") {
+                for (root, src) in piRoots {
+                    if let path = root.match(rawPath) {
+                        if root.matchVisible(path) != nil, piSeen.insert(path).inserted {
+                            piEntries.append((path, src))
+                        }
+                        break
                     }
                 }
-                flushIdleClaude(&st, &out)
+            }
+        }
+        // A Codex session moved to archived_sessions shows up as a missing old path and a new one;
+        // forget its state only when no live copy took the key.
+        for key in goneStreamKeys where !touchedStreamKeys.contains(key) { cache.files[key] = nil }
+
+        // Flush any idle pending Claude responses on files that weren't modified in this batch.
+        for key in cache.files.keys where !touchedStreamKeys.contains(key) {
+            if let existing = cache.files[key], existing.pending != nil {
+                var st = existing
+                flushIdleClaude(&st, now: now, &out)
                 cache.files[key] = st
             }
         }
-        // Sub-agent responses whose parent's tier wasn't known yet when they were read.
+
+        processStreamJobs(streamJobs, now: now, &out)
+        resolveCodexParentTiers(&out)
+
+        if !agyDBs.isEmpty { scanAntigravityPaths(agyDBs, cutoff: cutoff, now: now, &out) }
+        if !openCodeDBs.isEmpty || !openCodeJSONs.isEmpty {
+            scanOpenCodePaths(dbPaths: openCodeDBs, jsonPaths: openCodeJSONs, cutoff: cutoff, now: now, &out)
+        }
+        if !grokFiles.isEmpty { scanGrokPaths(grokFiles, cutoff: cutoff, now: now, &out) }
+        if !piEntries.isEmpty { scanPiAgentPaths(piEntries, cutoff: cutoff, now: now, &out) }
+        if !copilotFiles.isEmpty { scanCopilotPaths(copilotFiles, cutoff: cutoff, now: now, &out) }
+
+        if !out.isEmpty {
+            finishScan(out, now: now)
+        }
+        return out
+    }
+
+    private func enqueueStreamPath(
+        _ path: String, key: String, source: Source, cutoffUnix: Double, now: Double,
+        _ touchedKeys: inout Set<String>, _ goneKeys: inout [String], _ jobs: inout [StreamJob], _ out: inout [Sample]
+    ) {
+        guard !touchedKeys.contains(key) else { return }
+        guard let info = fastStat(path), info.mtime >= cutoffUnix else {
+            goneKeys.append(key)
+            return
+        }
+        touchedKeys.insert(key)
+        var st: FileState
+        if let existing = cache.files[key] {
+            st = existing
+            if existing.size == info.size {
+                if existing.pending != nil {
+                    flushIdleClaude(&st, now: now, &out)
+                    cache.files[key] = st
+                }
+                return
+            }
+            if info.size < st.offset { st = FileState() }
+        } else {
+            st = FileState()
+        }
+        st.size = info.size
+        jobs.append(StreamJob(path: path, key: key, source: source, size: info.size, state: st))
+    }
+
+    private func processStreamJobs(_ jobs: [StreamJob], now: Double, _ out: inout [Sample]) {
+        guard !jobs.isEmpty else { return }
+        let defaultTier = codexDefaultTier
+        // Schedule largest unread byte ranges first (LPT) to avoid multi-core tail stragglers.
+        let order = jobs.indices.sorted {
+            let a = jobs[$0].size >= jobs[$0].state.offset ? jobs[$0].size - jobs[$0].state.offset : 0
+            let b = jobs[$1].size >= jobs[$1].state.offset ? jobs[$1].size - jobs[$1].state.offset : 0
+            return a > b
+        }
+        var results = [StreamResult?](repeating: nil, count: jobs.count)
+
+        results.withUnsafeMutableBufferPointer { buf in
+            let ptr = buf.baseAddress!
+            parallelForWithBuffer(count: order.count) { slot, buffer in
+                let i = order[slot]
+                let job = jobs[i]
+                var st = job.state
+                var items: [(Sample, String?)] = []
+                var threadTiers: [(String, String)] = []
+
+                switch job.source {
+                case .claude:
+                    st.offset = forEachLine(path: job.path, from: st.offset, buffer: buffer) { line in
+                        Scanner.handleClaudeLine(line, &st, &items)
+                    }
+                    Scanner.flushIdleClaudeStatic(&st, now: now, &items)
+                    if st.recentTs.count > 64 {
+                        Scanner.pruneRecentTs(&st.recentTs, keep: 64)
+                    }
+                    if ephemeral { st.recentTs.removeAll(keepingCapacity: false) }
+                case .codex:
+                    st.offset = forEachLine(path: job.path, from: st.offset, buffer: buffer) { line in
+                        Scanner.handleCodexLine(line, defaultTier: defaultTier, &st, &items, &threadTiers)
+                    }
+                case .copilot, .antigravity, .opencode, .grok, .pi, .omp:
+                    break
+                }
+                ptr[i] = StreamResult(state: st, items: items, threadTiers: threadTiers)
+            }
+        }
+
+        // Merge in original deterministic order for identical dedup and state semantics.
+        for i in jobs.indices {
+            guard let res = results[i] else { continue }
+            if !ephemeral {
+                cache.files[jobs[i].key] = res.state
+            }
+            for (tid, tier) in res.threadTiers {
+                cache.threadTiers[tid] = tier
+            }
+            for (sample, id) in res.items {
+                add(sample, id: id, now: now, &out)
+            }
+        }
+    }
+
+    private func resolveCodexParentTiers(_ out: inout [Sample]) {
         for i in out.indices where out[i].tier?.hasPrefix(Scanner.parentMarker) == true {
             let parent = String(out[i].tier!.dropFirst(Scanner.parentMarker.count))
             out[i].tier = Scanner.normalizeTier(cache.threadTiers[parent] ?? codexDefaultTier)
         }
-        scanAntigravity(cutoff: cutoff, &out)
-        scanOpenCode(cutoff: cutoff, &out)
-        scanGrok(cutoff: cutoff, &out)
-        scanPiAgents(cutoff: cutoff, &out)
-        scanCopilot(cutoff: cutoff, &out)
-        cache.samples.append(contentsOf: out)
-        for s in out where !freshScan || s.end > history.updatedAt { history.add(s) }
-        history.updatedAt = Date().timeIntervalSince1970
-        if history.coveredFrom == 0 { history.coveredFrom = history.updatedAt - lookback }
+    }
+
+    private func finishScan(_ out: [Sample], now: Double) {
+        guard !ephemeral else { return }
+        if !out.isEmpty {
+            cache.samples.append(contentsOf: out)
+            for s in out where !freshScan || s.end > history.updatedAt { history.add(s) }
+        }
+        history.updatedAt = now
+        if history.coveredFrom == 0 { history.coveredFrom = now - lookback }
         freshScan = false
-        return out
     }
 
     // MARK: Codex
 
-    private func handleCodex(_ line: UnsafeRawBufferPointer, _ st: inout FileState, _ out: inout [Sample]) {
-        let head = String(decoding: UnsafeRawBufferPointer(rebasing: line.prefix(320)), as: UTF8.self)
-        guard let top = value(of: "\"type\":\"", in: head) else { return }
-        switch top {
-        case "turn_context":
-            guard let obj = json(line), let p = obj["payload"] as? [String: Any] else { return }
+    private static func handleCodexLine(
+        _ line: UnsafeRawBufferPointer,
+        defaultTier: String?,
+        _ st: inout FileState,
+        _ items: inout [(Sample, String?)],
+        _ threadTiers: inout [(String, String)]
+    ) {
+        let head = UnsafeRawBufferPointer(rebasing: line.prefix(320))
+        guard let top = bytesValue(after: "\"type\":\"", in: head) else { return }
+
+        if bytesEqual(top, "turn_context") {
+            guard let obj = decodeJSON(line), let p = obj["payload"] as? [String: Any] else { return }
             if let m = p["model"] as? String { st.model = m }
-        case "session_meta":
-            guard let obj = json(line), let p = obj["payload"] as? [String: Any] else { return }
+        } else if bytesEqual(top, "session_meta") {
+            guard let obj = decodeJSON(line), let p = obj["payload"] as? [String: Any] else { return }
             st.threadId = p["id"] as? String
             st.parentThread = p["parent_thread_id"] as? String
-        case "token_usage_record":
-            guard let ts = timestamp(head), let obj = json(line), let p = obj["payload"] as? [String: Any],
+        } else if bytesEqual(top, "token_usage_record") {
+            guard let ts = rawTimestamp(head), let obj = decodeJSON(line), let p = obj["payload"] as? [String: Any],
                   let usage = p["usage"] as? [String: Any], let tokens = usage["output_tokens"] as? Int else { return }
             if let start = st.lastInput, let model = st.model {
-                add(Sample(source: .codex, model: model, end: ts, duration: ts - start, tokens: tokens,
-                           tier: codexTier(st)),
-                    id: p["response_id"] as? String, &out)
+                items.append((
+                    Sample(source: .codex, model: model, end: ts, duration: ts - start, tokens: tokens,
+                           tier: codexTierStatic(st, defaultTier: defaultTier)),
+                    p["response_id"] as? String
+                ))
             }
             st.lastInput = ts
-        case "event_msg":
-            switch payloadType(head) {
-            case "task_started":
-                st.lastInput = timestamp(head) ?? st.lastInput
-            case "thread_settings_applied":
-                guard let obj = json(line), let p = obj["payload"] as? [String: Any],
+        } else if bytesEqual(top, "event_msg") {
+            guard let pt = bytesValue(after: "\"payload\":{\"type\":\"", in: head) else { return }
+            if bytesEqual(pt, "task_started") {
+                if let ts = rawTimestamp(head) { st.lastInput = ts }
+            } else if bytesEqual(pt, "thread_settings_applied") {
+                guard let obj = decodeJSON(line), let p = obj["payload"] as? [String: Any],
                       let settings = p["thread_settings"] as? [String: Any] else { return }
-                st.tier = settings["service_tier"] as? String ?? "default"
-                if let id = st.threadId { cache.threadTiers[id] = st.tier }
-            default: break
+                let tier = settings["service_tier"] as? String ?? "default"
+                st.tier = tier
+                if let id = st.threadId { threadTiers.append((id, tier)) }
             }
-        case "response_item":
-            guard let pt = payloadType(head) else { return }
-            if pt.hasSuffix("_output") || (pt == "message" && head.contains("\"role\":\"user\"")) {
-                st.lastInput = timestamp(head) ?? st.lastInput
+        } else if bytesEqual(top, "response_item") {
+            guard let pt = bytesValue(after: "\"payload\":{\"type\":\"", in: head) else { return }
+            if bytesHasSuffix(pt, "_output") || (bytesEqual(pt, "message") && bytesContains(head, "\"role\":\"user\"")) {
+                if let ts = rawTimestamp(head) { st.lastInput = ts }
             }
-        default: break
         }
+    }
+
+    @inline(__always)
+    private static func bytesHasSuffix(_ slice: UnsafeRawBufferPointer, _ suffix: StaticString) -> Bool {
+        let n = suffix.utf8CodeUnitCount
+        guard slice.count >= n, let base = slice.baseAddress else { return false }
+        return memcmp(base + (slice.count - n), suffix.utf8Start, n) == 0
+    }
+
+    @inline(__always)
+    private static func rawTimestamp(_ head: UnsafeRawBufferPointer) -> Double? {
+        guard let v = bytesValue(after: "\"timestamp\":\"", in: head), let base = v.baseAddress else { return nil }
+        return parseISO(base.assumingMemoryBound(to: UInt8.self), count: v.count)
     }
 
     /// Codex sessions log their tier only when settings are applied. Sub-agents usually
     /// don't, and inherit the parent's; anything else falls back to config.toml.
-    private func codexTier(_ st: FileState) -> String? {
+    private static func codexTierStatic(_ st: FileState, defaultTier: String?) -> String? {
         if let tier = st.tier { return Scanner.normalizeTier(tier) }
         if let parent = st.parentThread {
-            if let tier = cache.threadTiers[parent] { return Scanner.normalizeTier(tier) }
-            return Scanner.parentMarker + parent   // resolved after this scan's files are read
+            return Scanner.parentMarker + parent   // resolved after this scan's files are merged
         }
-        return Scanner.normalizeTier(codexDefaultTier)
+        return Scanner.normalizeTier(defaultTier)
     }
 
     private static let parentMarker = "parent:"
@@ -287,22 +629,174 @@ final class Scanner: @unchecked Sendable {
     }
 
     private func readCodexDefaultTier() -> String? {
-        guard let text = try? String(contentsOf: home.appendingPathComponent(".codex/config.toml"), encoding: .utf8) else { return nil }
+        let path = home.appendingPathComponent(".codex/config.toml").path
+        guard let mtime = fastMtime(path) else {
+            codexConfigMtime = nil
+            return nil
+        }
+        if codexConfigMtime == mtime { return codexDefaultTier }
+        codexConfigMtime = mtime
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
         for line in text.split(separator: "\n") where line.hasPrefix("service_tier") {
             return line.split(separator: "\"").dropFirst().first.map(String.init)
         }
         return nil
     }
 
-    private func payloadType(_ head: String) -> String? {
-        guard let r = head.range(of: "\"payload\":{\"type\":\"") else { return nil }
-        return head[r.upperBound...].prefix { $0 != "\"" }.description
-    }
-
     // MARK: Claude Code
 
-    private func handleClaude(_ line: UnsafeRawBufferPointer, _ st: inout FileState, _ out: inout [Sample]) {
-        guard let obj = json(line), let tsStr = obj["timestamp"] as? String, let ts = parseISO(tsStr) else { return }
+    private enum ClaudeLineType { case other, user, assistant }
+
+    /// Zero-allocation byte-level Claude JSONL parser. Skips giant `"content"`/`"toolUseResult"`/blob
+    /// payloads at NEON `memchr` speed, falling back to `JSONSerialization` if any key/string is escaped.
+    private static func handleClaudeLine(
+        _ line: UnsafeRawBufferPointer, _ st: inout FileState, _ items: inout [(Sample, String?)]
+    ) {
+        var ts: Double?
+        var lineType = ClaudeLineType.other
+        var sawType = false
+        var uuidSlice: UnsafeRawBufferPointer?
+        var parentUuidSlice: UnsafeRawBufferPointer?
+        var sawParentUuid = false
+        var messageSlice: UnsafeRawBufferPointer?
+        var needsFallback = false
+
+        let ok = scanJSONObjectUntil(line) { key, val in
+            switch key.count {
+            case 4:
+                if bytesEqual(key, "type") {
+                    sawType = true
+                    if let s = unescapedJSONString(val, needsFallback: &needsFallback) {
+                        if bytesEqual(s, "assistant") { lineType = .assistant }
+                        else if bytesEqual(s, "user") { lineType = .user }
+                        else { lineType = .other }
+                    }
+                } else if bytesEqual(key, "uuid") {
+                    uuidSlice = unescapedJSONString(val, needsFallback: &needsFallback)
+                }
+            case 7:
+                if bytesEqual(key, "message") {
+                    messageSlice = val
+                }
+            case 9:
+                if bytesEqual(key, "timestamp") {
+                    if let s = unescapedJSONString(val, needsFallback: &needsFallback), let base = s.baseAddress {
+                        ts = parseISO(base.assumingMemoryBound(to: UInt8.self), count: s.count)
+                    }
+                }
+            case 10:
+                if bytesEqual(key, "parentUuid") {
+                    sawParentUuid = true
+                    parentUuidSlice = unescapedJSONString(val, needsFallback: &needsFallback)
+                }
+            default:
+                break
+            }
+            if needsFallback { return false }
+            // Early exit once all needed top-level fields are found (skips multi-MB trailing toolUseResult blobs).
+            if ts != nil, sawType, sawParentUuid, uuidSlice != nil {
+                if lineType == .user { return false }
+                if lineType == .assistant, messageSlice != nil { return false }
+            }
+            return true
+        }
+
+        if !ok || needsFallback {
+            handleClaudeFallback(line, &st, &items)
+            return
+        }
+        guard let ts else { return }
+
+        if lineType == .assistant, let msgRaw = messageSlice {
+            var idSlice: UnsafeRawBufferPointer?
+            var modelSlice: UnsafeRawBufferPointer?
+            var usageSlice: UnsafeRawBufferPointer?
+            var msgFallback = false
+
+            let msgOK = scanJSONObjectUntil(msgRaw) { key, val in
+                switch key.count {
+                case 2:
+                    if bytesEqual(key, "id") {
+                        idSlice = unescapedJSONString(val, needsFallback: &msgFallback)
+                    }
+                case 5:
+                    if bytesEqual(key, "model") {
+                        modelSlice = unescapedJSONString(val, needsFallback: &msgFallback)
+                    } else if bytesEqual(key, "usage") {
+                        usageSlice = val
+                    }
+                default:
+                    break
+                }
+                if msgFallback { return false }
+                return !(idSlice != nil && modelSlice != nil && usageSlice != nil)
+            }
+            if !msgOK || msgFallback {
+                handleClaudeFallback(line, &st, &items)
+                return
+            }
+
+            if let idSlice, let modelSlice, !bytesEqual(modelSlice, "<synthetic>"),
+               let usageRaw = usageSlice, usageRaw.first == 0x7B {
+                var tokens = 0
+                var speedSlice: UnsafeRawBufferPointer?
+                var usageFallback = false
+
+                let usageOK = scanJSONObject(usageRaw) { key, val in
+                    if key.count == 13, bytesEqual(key, "output_tokens") {
+                        if let n = parseJSONInt(val) {
+                            tokens = n
+                        } else if !bytesEqual(val, "null") {
+                            usageFallback = true
+                        }
+                    } else if key.count == 5, bytesEqual(key, "speed") {
+                        speedSlice = unescapedJSONString(val, needsFallback: &usageFallback)
+                    }
+                }
+                if !usageOK || usageFallback {
+                    handleClaudeFallback(line, &st, &items)
+                    return
+                }
+
+                let id = stringFromBytes(idSlice)
+                let model = stringFromBytes(modelSlice)
+                let tier = Scanner.normalizeTier(speedSlice.map(stringFromBytes))
+                if var p = st.pending, p.id == id {
+                    p.last = max(p.last, ts)
+                    p.tokens = max(p.tokens, tokens)
+                    st.pending = p
+                } else {
+                    if let p = st.pending { emitStatic(p, &items) }
+                    let parentTs = parentUuidSlice.flatMap { st.recentTs[stringFromBytes($0)] }
+                    let start = parentTs ?? st.lastNonAssistant ?? ts
+                    st.pending = ClaudePending(id: id, model: model, start: start, last: ts, tokens: tokens, tier: tier)
+                }
+            }
+        } else if lineType == .user {
+            // Not the end of the pending response: tools can run (and post results) while
+            // the same message is still streaming. It ends when the next message starts.
+            st.lastNonAssistant = ts
+        }
+
+        if let uuidSlice {
+            if st.recentTs.count > 2000 { Scanner.pruneRecentTs(&st.recentTs, keep: 256) }
+            let uuid = stringFromBytes(uuidSlice)
+            // Only prompts/tool results and responses mark real time. Attachments and other
+            // bookkeeping entries are often written when the response lands, so they inherit
+            // their parent's time instead of cutting the measured duration short.
+            if lineType == .user || lineType == .assistant {
+                st.recentTs[uuid] = ts
+            } else {
+                let parentTs = parentUuidSlice.flatMap { st.recentTs[stringFromBytes($0)] }
+                st.recentTs[uuid] = parentTs ?? ts
+            }
+        }
+    }
+
+    private static func handleClaudeFallback(
+        _ line: UnsafeRawBufferPointer, _ st: inout FileState, _ items: inout [(Sample, String?)]
+    ) {
+        guard let obj = decodeJSON(line), let tsStr = obj["timestamp"] as? String, let ts = parseISO(tsStr) else { return }
         let type = obj["type"] as? String
         if type == "assistant", let msg = obj["message"] as? [String: Any],
            let id = msg["id"] as? String, let model = msg["model"] as? String, model != "<synthetic>",
@@ -312,44 +806,59 @@ final class Scanner: @unchecked Sendable {
             if var p = st.pending, p.id == id {
                 p.last = max(p.last, ts); p.tokens = max(p.tokens, tokens); st.pending = p
             } else {
-                if let p = st.pending { emit(p, &out) }
+                if let p = st.pending { emitStatic(p, &items) }
                 let parentTs = (obj["parentUuid"] as? String).flatMap { st.recentTs[$0] }
                 let start = parentTs ?? st.lastNonAssistant ?? ts
                 st.pending = ClaudePending(id: id, model: model, start: start, last: ts, tokens: tokens, tier: tier)
             }
         } else if type == "user" {
-            // Not the end of the pending response: tools can run (and post results) while
-            // the same message is still streaming. It ends when the next message starts.
             st.lastNonAssistant = ts
         }
         if let uuid = obj["uuid"] as? String {
-            if st.recentTs.count > 2000 { st.recentTs.removeAll(keepingCapacity: true) }
-            // Only prompts/tool results and responses mark real time. Attachments and other
-            // bookkeeping entries are often written when the response lands, so they inherit
-            // their parent's time instead of cutting the measured duration short.
+            if st.recentTs.count > 2000 { Scanner.pruneRecentTs(&st.recentTs, keep: 256) }
             let parentTs = (obj["parentUuid"] as? String).flatMap { st.recentTs[$0] }
             st.recentTs[uuid] = (type == "user" || type == "assistant") ? ts : (parentTs ?? ts)
         }
     }
 
+    /// Keeps the `keep` newest UUID timestamps instead of wiping all entries on overflow.
+    static func pruneRecentTs(_ map: inout [String: Double], keep: Int) {
+        guard map.count > keep else { return }
+        let newest = map.sorted { $0.value > $1.value }.prefix(keep)
+        var compacted = Dictionary<String, Double>(minimumCapacity: keep)
+        for (k, v) in newest { compacted[k] = v }
+        map = compacted
+    }
+
     /// A Claude response that nothing followed yet: count it once it's clearly finished.
-    private func flushIdleClaude(_ st: inout FileState, _ out: inout [Sample]) {
-        guard let p = st.pending, Date().timeIntervalSince1970 - p.last > 30 else { return }
-        emit(p, &out)
+    private func flushIdleClaude(_ st: inout FileState, now: Double, _ out: inout [Sample]) {
+        guard let p = st.pending, now - p.last > 30 else { return }
+        add(Sample(source: .claude, model: p.model, end: p.last, duration: p.last - p.start, tokens: p.tokens,
+                   tier: p.tier),
+            id: p.id, now: now, &out)
         st.pending = nil
     }
 
-    private func emit(_ p: ClaudePending, _ out: inout [Sample]) {
-        add(Sample(source: .claude, model: p.model, end: p.last, duration: p.last - p.start, tokens: p.tokens,
-                   tier: p.tier),
-            id: p.id, &out)
+    private static func flushIdleClaudeStatic(_ st: inout FileState, now: Double, _ items: inout [(Sample, String?)]) {
+        guard let p = st.pending, now - p.last > 30 else { return }
+        emitStatic(p, &items)
+        st.pending = nil
     }
 
-    func add(_ s: Sample, id: String? = nil, _ out: inout [Sample]) {
+    private static func emitStatic(_ p: ClaudePending, _ items: inout [(Sample, String?)]) {
+        items.append((
+            Sample(source: .claude, model: p.model, end: p.last, duration: p.last - p.start, tokens: p.tokens,
+                   tier: p.tier),
+            p.id
+        ))
+    }
+
+    func add(_ s: Sample, id: String? = nil, now: Double? = nil, _ out: inout [Sample]) {
         // Below ~200 output tokens the wait for the first token dominates and the
         // measured rate says more about latency than speed, so skip those.
+        let current = now ?? Date().timeIntervalSince1970
         guard s.tokens >= 200, s.duration > 0.2, s.tps < 5000,
-              s.end >= Date().timeIntervalSince1970 - lookback else { return }
+              s.end >= current - lookback else { return }
         if let id {
             guard cache.seen[id] == nil else { return }
             cache.seen[id] = s.end
@@ -359,65 +868,13 @@ final class Scanner: @unchecked Sendable {
 
     // MARK: Helpers
 
-    private func value(of marker: String, in s: String) -> String? {
-        guard let r = s.range(of: marker) else { return nil }
-        return String(s[r.upperBound...].prefix { $0 != "\"" })
-    }
-
-    private func timestamp(_ head: String) -> Double? {
-        value(of: "\"timestamp\":\"", in: head).flatMap(parseISO)
-    }
-
-    func json(_ line: UnsafeRawBufferPointer) -> [String: Any]? {
+    static func decodeJSON(_ line: UnsafeRawBufferPointer) -> [String: Any]? {
         guard let base = line.baseAddress else { return nil }
         let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: line.count, deallocator: .none)
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
-}
 
-/// Fast parser for "2026-10-09T06:59:47.669Z".
-func parseISO(_ s: String) -> Double? {
-    let u = Array(s.utf8)
-    guard u.count >= 20, u[4] == 45, u[10] == 84 else { return nil }
-    func n(_ a: Int, _ b: Int) -> Int32 {
-        var v: Int32 = 0
-        for i in a..<b { v = v * 10 + Int32(u[i] &- 48) }
-        return v
+    func json(_ line: UnsafeRawBufferPointer) -> [String: Any]? {
+        Scanner.decodeJSON(line)
     }
-    var t = tm()
-    t.tm_year = n(0, 4) - 1900; t.tm_mon = n(5, 7) - 1; t.tm_mday = n(8, 10)
-    t.tm_hour = n(11, 13); t.tm_min = n(14, 16); t.tm_sec = n(17, 19)
-    var frac = 0.0
-    if u[19] == 46 {
-        var i = 20, scale = 0.1
-        while i < u.count, u[i] >= 48, u[i] <= 57 { frac += Double(u[i] - 48) * scale; scale /= 10; i += 1 }
-    }
-    return Double(timegm(&t)) + frac
-}
-
-/// Calls `body` for each complete line starting at `offset`; returns the offset after the last newline.
-func forEachLine(path: String, from offset: UInt64, _ body: (UnsafeRawBufferPointer) -> Void) -> UInt64 {
-    guard let fh = FileHandle(forReadingAtPath: path) else { return offset }
-    defer { try? fh.close() }
-    do { try fh.seek(toOffset: offset) } catch { return offset }
-    var pos = offset
-    var carry = Data()
-    while let chunk = try? fh.read(upToCount: 8 << 20), !chunk.isEmpty {
-        var buf = carry
-        buf.append(chunk)
-        var consumed = 0
-        buf.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            var start = 0
-            while start < raw.count, let nl = memchr(base + start, 0x0A, raw.count - start) {
-                let end = base.distance(to: UnsafeRawPointer(nl))
-                if end > start { body(UnsafeRawBufferPointer(rebasing: raw[start..<end])) }
-                start = end + 1
-            }
-            consumed = start
-        }
-        pos += UInt64(consumed)
-        carry = buf.subdata(in: consumed..<buf.count)
-    }
-    return pos
 }

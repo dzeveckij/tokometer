@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// One model's responses on one local calendar day.
@@ -14,7 +15,13 @@ struct DayStat: Codable {
     mutating func add(_ s: Sample) {
         count += 1
         tokens += s.tokens
-        if let r = s.requested { requested = (requested ?? [:]).merging([r: 1], uniquingKeysWith: +) }
+        if let r = s.requested {
+            if requested == nil {
+                requested = [r: 1]
+            } else {
+                requested![r, default: 0] += 1
+            }
+        }
         if values.count < DayStat.cap {
             values.append(Float(s.tps))
         } else {
@@ -68,7 +75,30 @@ struct History: Codable {
     }
 
     static func day(_ t: Double) -> String {
-        let c = Calendar.current.dateComponents([.year, .month, .day], from: Date(timeIntervalSince1970: t))
-        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+        let calendar = Calendar.current
+        guard calendar.identifier == .gregorian else {
+            // Non-Gregorian calendars name days differently; keep the keys history was written with.
+            let c = calendar.dateComponents([.year, .month, .day], from: Date(timeIntervalSince1970: t))
+            return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+        }
+        var tt = time_t(t.rounded(.down))
+        var lt = tm()
+        localtime_r(&tt, &lt)
+        let y = Int(lt.tm_year) + 1900
+        let m = Int(lt.tm_mon) + 1
+        let d = Int(lt.tm_mday)
+        let buf: [UInt8] = [
+            UInt8(48 + (y / 1000) % 10),
+            UInt8(48 + (y / 100) % 10),
+            UInt8(48 + (y / 10) % 10),
+            UInt8(48 + y % 10),
+            45,
+            UInt8(48 + (m / 10) % 10),
+            UInt8(48 + m % 10),
+            45,
+            UInt8(48 + (d / 10) % 10),
+            UInt8(48 + d % 10),
+        ]
+        return String(decoding: buf, as: UTF8.self)
     }
 }

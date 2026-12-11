@@ -54,7 +54,7 @@ enum Main {
     static func dump() {
         let args = CommandLine.arguments
         let days = args.firstIndex(of: "--days").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil } ?? 1
-        let scanner = Scanner(lookback: days * 86400)
+        let scanner = Scanner(lookback: days * 86400, ephemeral: true)
         let t0 = Date()
         let samples = scanner.scan()
         print(String(format: "scanned in %.1fs, %d samples", Date().timeIntervalSince(t0), samples.count))
