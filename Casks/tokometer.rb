@@ -1,6 +1,6 @@
 cask "tokometer" do
-  version "0.7.0"
-  sha256 "cf02fdbf758392c7304169c52ac608de36b9e454246436ee8c58a600547b4458"
+  version "1.0.0"
+  sha256 "b325e33edd35753a7534739e6ffdea58134336b733233eb7661d76af24c1e17d"
 
   url "https://github.com/dzeveckij/tokometer/releases/download/v#{version}/Tokometer-#{version}.zip"
   name "Tokometer"
