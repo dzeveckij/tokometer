@@ -103,11 +103,16 @@ struct PanelView: View {
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var listHeight: CGFloat = 0
     @State private var panelHeight: CGFloat = 0
-    var maxListHeight: CGFloat = 560
+    @AppStorage("panelWidth") private var savedWidth = PanelSize.width
+    @AppStorage("panelListHeight") private var savedListHeight = PanelSize.listHeight
+    /// Set for snapshots, which ignore the saved size.
+    var maxListHeight: CGFloat?
 
     var body: some View {
         @Bindable var store = store
         let stats = store.stats
+        let width = maxListHeight == nil ? savedWidth : PanelSize.width
+        let shownHeight = min(listHeight, maxListHeight ?? min(savedListHeight, PanelSize.heightRange.upperBound))
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Tokens / second").font(.headline)
@@ -123,12 +128,12 @@ struct PanelView: View {
                     .foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 60)
             }
 
-            // Grow with content, scroll once it would get taller than maxListHeight.
+            // Grow with content, scroll once it would get taller than the chosen height.
             ScrollView {
                 modelList(stats)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
             }
-            .frame(height: min(listHeight, maxListHeight))
+            .frame(height: shownHeight)
 
             Divider()
             HStack {
@@ -145,15 +150,17 @@ struct PanelView: View {
                 Text(footer).font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }.controlSize(.small)
+                ResizeGrip(width: $savedWidth, height: $savedListHeight,
+                           shownHeight: shownHeight, contentHeight: listHeight)
             }
         }
         .padding(14)
-        .frame(width: 400)
+        .frame(width: width)
         .fixedSize(horizontal: false, vertical: true)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { panelHeight = $0 }
         // The menu window doesn't follow content that shrinks (folding a section left an
         // empty band), so size it ourselves.
-        .background(WindowFitter(height: panelHeight))
+        .background(WindowFitter(width: width, height: panelHeight))
     }
 
     private func modelList(_ stats: [ModelStats]) -> some View {
@@ -180,22 +187,88 @@ struct PanelView: View {
     }
 }
 
-/// Resizes the hosting window so its content area is exactly `height` tall, keeping the
-/// top edge fixed (the menu bar panel hangs from the top).
+enum PanelSize {
+    static let width = 400.0, listHeight = 560.0
+    static let widthRange = 360.0...900.0
+    /// Leaves room on screen for the panel's header and footer.
+    static var heightRange: ClosedRange<Double> { 120...max(120, (NSScreen.main?.visibleFrame.height ?? 800) - 180) }
+}
+
+/// Bottom-right handle: drag to resize the panel, double-click to reset.
+struct ResizeGrip: View {
+    @Binding var width: Double
+    @Binding var height: Double
+    let shownHeight: CGFloat
+    let contentHeight: CGFloat
+
+    var body: some View {
+        Image(systemName: "arrow.up.left.and.arrow.down.right")
+            .font(.caption2).foregroundStyle(.secondary)
+            .frame(width: 18, height: 18)
+            .overlay(DragArea(
+                start: { CGSize(width: width, height: shownHeight) },
+                drag: { width = Double($0.width).clamped(to: PanelSize.widthRange); setHeight($0.height) },
+                reset: { width = PanelSize.width; height = PanelSize.listHeight }))
+            .help("Drag to resize, double-click to reset")
+            .accessibilityElement()
+            .accessibilityLabel("Panel height")
+            .accessibilityAdjustableAction { setHeight(shownHeight + ($0 == .increment ? 100 : -100)) }
+    }
+
+    /// Once everything fits, keep the larger limit so models added later aren't cut off.
+    private func setHeight(_ new: Double) {
+        height = (new >= contentHeight ? max(height, new) : new).clamped(to: PanelSize.heightRange)
+    }
+}
+
+/// AppKit mouse tracking: a SwiftUI drag gesture stops once the pointer leaves the menu window.
+private struct DragArea: NSViewRepresentable {
+    let start: () -> CGSize
+    let drag: (CGSize) -> Void
+    let reset: () -> Void
+
+    func makeNSView(context: Context) -> Area { Area() }
+    func updateNSView(_ view: Area, context: Context) { view.area = self }
+
+    final class Area: NSView {
+        var area: DragArea?
+        private var from = (mouse: NSPoint.zero, size: CGSize.zero)
+
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount == 2 { area?.reset(); return }
+            from = (NSEvent.mouseLocation, area?.start() ?? .zero)
+        }
+        override func mouseDragged(with event: NSEvent) {
+            // Screen coordinates: the window moves under the pointer while resizing.
+            let mouse = NSEvent.mouseLocation
+            area?.drag(CGSize(width: from.size.width + mouse.x - from.mouse.x,
+                              height: from.size.height + from.mouse.y - mouse.y))
+        }
+    }
+}
+
+extension Double {
+    func clamped(to range: ClosedRange<Double>) -> Double { min(max(self, range.lowerBound), range.upperBound) }
+}
+
+/// Resizes the hosting window so its content area is exactly `width` × `height`, keeping the
+/// top left corner fixed (the menu bar panel hangs from the top).
 struct WindowFitter: NSViewRepresentable {
+    let width: CGFloat
     let height: CGFloat
 
     func makeNSView(context: Context) -> NSView { NSView() }
 
     func updateNSView(_ view: NSView, context: Context) {
-        let height = height
+        let width = width, height = height
         DispatchQueue.main.async {
             guard height > 0, let window = view.window else { return }
             let frame = window.frame
-            let delta = height - window.contentRect(forFrameRect: frame).height
-            guard abs(delta) > 0.5 else { return }
+            let content = window.contentRect(forFrameRect: frame)
+            let delta = height - content.height, widthDelta = width - content.width
+            guard abs(delta) > 0.5 || abs(widthDelta) > 0.5 else { return }
             window.setFrame(NSRect(x: frame.minX, y: frame.minY - delta,
-                                   width: frame.width, height: frame.height + delta), display: true)
+                                   width: frame.width + widthDelta, height: frame.height + delta), display: true)
         }
     }
 }

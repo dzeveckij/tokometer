@@ -20,6 +20,7 @@ No API keys, no proxies, no network access. Tokometer only reads the session log
 - **Compared with usual:** each model's recent speed is shown against its own 7-day median (↑12% green, ↓18% orange/red), and the menu bar gets an arrow when the current model is clearly off its usual pace
 - **History:** 15 min / 1 h / 24 h windows from individual responses, plus 7 day / 30 day windows from daily summaries kept for 30 days
 - Collapsible providers: click a provider header to fold its models into a one-line summary
+- Resizable panel: drag the handle in the bottom-right corner, double-click it to reset
 - Fast incremental scanning: only newly appended log data is read
 - Optional launch at login
 
