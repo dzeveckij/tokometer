@@ -24,6 +24,7 @@ extension Scanner {
         for (agentDir, source) in resolvedPiAgentDirs() {
             fastWalkFiles(root: agentDir.appendingPathComponent("sessions").path, matchName: { $0.hasSuffix(".jsonl") }) { file in
                 let key = file.path
+                note(source, changed: file.mtime, path: key)
                 if file.mtime < cutoffUnix {
                     cache.files[key] = nil
                     return

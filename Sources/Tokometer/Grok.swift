@@ -20,6 +20,7 @@ extension Scanner {
 
         fastWalkFiles(root: resolvedGrokSessionsDir().path, matchName: { $0 == "updates.jsonl" }) { file in
             let key = file.path
+            note(.grok, changed: file.mtime, path: key)
             if file.mtime < cutoffUnix {
                 cache.files[key] = nil
                 return

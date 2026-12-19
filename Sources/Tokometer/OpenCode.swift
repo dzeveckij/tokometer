@@ -46,11 +46,14 @@ extension Scanner {
                 if walNames.contains(walName), let wm = fastMtime(dirPath + "/" + walName), wm > stamp {
                     stamp = wm
                 }
+                note(.opencode, changed: stamp)
                 if stamp < cutoffUnix { cache.files[path] = nil; continue }
                 seenKeys?.insert(path)
                 var st = cache.files[path] ?? FileState()
                 if st.stamp == stamp { continue }
-                if readOpenCodeDB(path: path, now: now, &st, &out) { st.stamp = stamp }
+                let ok = readOpenCodeDB(path: path, now: now, &st, &out)
+                if ok { st.stamp = stamp }
+                noteQuery(.opencode, path: path, ok: ok)
                 cache.files[path] = st
             }
         }
@@ -59,6 +62,7 @@ extension Scanner {
         let messagesPath = dir.appendingPathComponent("storage/message").path
         fastWalkFiles(root: messagesPath, matchName: { $0.hasSuffix(".json") }) { file in
             let key = file.path
+            note(.opencode, changed: file.mtime, path: key)
             if file.mtime < cutoffUnix { cache.files[key] = nil; return }
             seenKeys?.insert(key)
             if cache.files[key]?.size == file.size, cache.files[key]?.stamp == file.mtime { return }

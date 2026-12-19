@@ -18,11 +18,12 @@ No API keys, no proxies, no network access. Tokometer only reads the session log
 - Live tokens/sec of the most recently active model right in the menu bar (or pin any model)
 - Per-model median, p90, response count, token volume and a sparkline
 - **Compared with usual:** each model's recent speed is shown against its own 7-day median (↑12% green, ↓18% orange/red), and the menu bar gets an arrow when the current model is clearly off its usual pace
-- **History:** 15 min / 1 h / 24 h windows from individual responses, plus 7 day / 30 day windows from daily summaries kept for 30 days
+- **History:** 15 min / 1 h / 24 h windows from individual responses, plus 7 day / 30 day windows from daily summaries
+- **Status:** the panel shows when logs are being scanned, and warns when a tool's recent logs can't be read or change without any reply being found in them (usually a changed log format).
 - Collapsible providers: click a provider header to fold its models into a one-line summary
 - Resizable panel: drag the handle in the bottom-right corner, double-click it to reset
 - Fast incremental scanning: only newly appended log data is read
-- Optional launch at login
+- **Settings** (gear in the panel): model name in the menu bar, launch at login, and which tools are shown
 
 ## Install
 
@@ -75,10 +76,10 @@ Models are labeled by what actually ran:
 
 To keep numbers honest:
 
-- Responses under **200 output tokens** are ignored, because for short replies the wait for the first token dominates and the rate reflects latency rather than speed.
+- Responses under **200 output tokens** are left out of speeds, because for short replies the wait for the first token dominates and the rate reflects latency rather than speed.
 - Responses duplicated by resumed or forked sessions are counted once.
-- Only the last 24 hours of individual responses are kept, and older log files are never opened. 7 D and 30 D come from daily summaries (a sample of speeds plus response and token counts, per model per day) kept for 30 days. On first launch Tokometer reads the previous 30 days of logs once, in the background, to fill them in; after that only new log data is read.
-- The menu bar falls back to an icon after 30 minutes without activity, so it never shows a stale speed.
+- Only the last 24 hours of individual responses are kept. 7 D and 30 D come from daily summaries (a sample of speeds plus response and token counts, per model per day), which are kept for good, even after the tools delete their logs. On first launch Tokometer reads all logs still on disk once, in the background, to fill them in; after that only new log data is read, except after more than 24 hours without Tokometer running, when it reads the logs changed since then to fill the gap.
+- The menu bar falls back to an icon after 30 minutes without activity, so it never shows a stale speed. While a pinned model is idle, it shows the latest active one.
 
 The big number on each row is the median of that model's last 5 responses.
 
@@ -100,7 +101,7 @@ To publish a release (builds locally, tags, pushes, and uploads the zip with `gh
 ./release.sh 0.1.0
 ```
 
-State lives in `~/Library/Application Support/Tokometer/`: `cache.json` (scan state, safe to delete) and `history.json` (daily summaries; deleting it resets 7 D / 30 D and the usual-speed baseline).
+State lives in `~/Library/Application Support/Tokometer/`: `cache.json` (scan state, safe to delete) and `history.json` (daily summaries; deleting it loses every day whose logs are gone).
 
 The icon's source is `Resources/icon.svg`; `swift scripts/make-icon.swift` renders it to `Resources/AppIcon.icns` and `docs/icon.png`.
 
@@ -114,5 +115,5 @@ Source layout:
 - `Copilot.swift`: GitHub Copilot CLI session log reader
 - `History.swift`: daily per-model summaries for 7 D / 30 D and the usual-speed baseline
 - `Store.swift`: samples, stats, settings
-- `App.swift`: menu bar UI
+- `App.swift`, `SettingsPage.swift`: menu bar UI and its settings
 

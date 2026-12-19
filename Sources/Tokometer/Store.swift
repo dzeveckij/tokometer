@@ -48,6 +48,30 @@ struct ModelStats: Identifiable {
     var change: Double? { usual.map { recent / $0 - 1 } }
 }
 
+/// Whether one tool's logs are being picked up.
+struct SourceHealth: Identifiable {
+    let source: Source
+    let logs: LogStatus
+    let problem: String?
+    var id: Source { source }
+
+    static func all(logs: [Source: LogStatus], history: History, now: Double) -> [SourceHealth] {
+        Source.allCases.compactMap { source in
+            let lastDay = history.days.filter { $0.value.keys.contains { ModelKey.split($0)?.source == source } }.keys.max()
+            guard logs[source] != nil || lastDay != nil else { return nil }
+            let status = logs[source] ?? LogStatus()
+            var problem: String?
+            if status.unreadable > 0 {
+                problem = "\(status.unreadable) recent log\(status.unreadable == 1 ? "" : "s") can't be read"
+            } else if now - status.changed < 86400, now - status.changed > 600, (lastDay ?? "") < History.day(now - 86400) {
+                // Most likely the tool changed its log format. Ten minutes leave time for a first reply.
+                problem = "logs changed, but no replies found in them"
+            }
+            return SourceHealth(source: source, logs: status, problem: problem)
+        }
+    }
+}
+
 /// Queue-confined live FSEvents state for `Store`. Only touched on `Store.queue`.
 private final class WatchState: @unchecked Sendable {
     var stream: FSEventStreamRef?
@@ -73,6 +97,11 @@ final class Store {
     }
     private(set) var scanning = false
     private(set) var importingHistory = false
+    private(set) var logs: [Source: LogStatus] = [:]
+    private(set) var lastFullScan: Date?
+    var health: [SourceHealth] {
+        SourceHealth.all(logs: logs, history: history, now: Date().timeIntervalSince1970)
+    }
     /// Bumped at most once per minute so rolling windows & 30-min bar expiry stay fresh without 5s churn.
     private(set) var clockMinute: Int = Int(Date().timeIntervalSince1970 / 60)
 
@@ -85,6 +114,10 @@ final class Store {
     }
     var showModelInBar: Bool = UserDefaults.standard.object(forKey: "showModelInBar") as? Bool ?? true {
         didSet { UserDefaults.standard.set(showModelInBar, forKey: "showModelInBar") }
+    }
+    /// Tools left out of the panel, the bar and the status. They're still scanned, so history has no gaps.
+    var hidden: Set<Source> = Set((UserDefaults.standard.stringArray(forKey: "hidden") ?? []).compactMap(Source.init)) {
+        didSet { UserDefaults.standard.set(hidden.map(\.rawValue), forKey: "hidden") }
     }
     /// Providers whose model list is folded away in the panel.
     var collapsed: Set<Source> = Set((UserDefaults.standard.stringArray(forKey: "collapsed") ?? []).compactMap(Source.init)) {
@@ -135,11 +168,13 @@ final class Store {
         queue.async { [weak self] in
             guard let self else { return }
             self.scanner.load()
+            let needsImport = self.scanner.needsImport
+            if needsImport { self.scanner.prepareImport() }
             let initial = self.scanner.cache.samples, history = self.scanner.history
             DispatchQueue.main.async { self.samples = initial; self.history = history }
             self.startFSEventsIfNeeded()
             self.runScan(forceFull: true, initial: true)
-            self.backfillIfNeeded()
+            if needsImport { self.importLogs() }
         }
         let t = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
@@ -163,6 +198,8 @@ final class Store {
 
     func loadCachedForSnapshot(collapsed: Set<Source>) {
         scanner.load()
+        _ = scanner.scan()   // in memory only, for what it says about the logs
+        logs = scanner.logs
         samples = scanner.cache.samples
         history = scanner.history
         persistCollapsed = false
@@ -261,10 +298,9 @@ final class Store {
     }
 
     /// Runs on the scan queue, so it never overlaps a scan.
-    nonisolated private func backfillIfNeeded() {
-        guard scanner.needsBackfill else { return }
+    nonisolated private func importLogs() {
         DispatchQueue.main.async { self.importingHistory = true }
-        scanner.backfill()
+        scanner.importLogs()
         let history = scanner.history
         DispatchQueue.main.async { self.history = history; self.importingHistory = false }
     }
@@ -286,6 +322,7 @@ final class Store {
             watch.needsFullScan = false
             watch.lastFullScan = now
             startFSEventsIfNeeded()
+            DispatchQueue.main.async { self.scanning = true }
             dirty = nil
         } else {
             if watch.dirtyPaths.isEmpty && !scanner.hasPendingClaude {
@@ -310,6 +347,16 @@ final class Store {
             watch.lastSave = now
         }
 
+        if doFull {
+            let logs = scanner.logs, history = scanner.history
+            DispatchQueue.main.async {
+                self.scanning = false
+                self.lastFullScan = Date(timeIntervalSince1970: now)
+                self.logs = logs
+                self.history = history   // includes short replies, which don't show up in `new`
+            }
+        }
+
         guard !new.isEmpty || initial else { return }
         let history = new.isEmpty ? nil : scanner.history
         DispatchQueue.main.async {
@@ -321,7 +368,6 @@ final class Store {
                 self.samples.append(contentsOf: new)
                 if let history { self.history = history }
             }
-            if initial { self.scanning = false }
         }
     }
 
@@ -353,7 +399,8 @@ final class Store {
             var keys = Set<String>()
             for d in dayKeys { keys.formUnion(history.days[d]?.keys ?? [:].keys) }
             return keys.compactMap { key -> ModelStats? in
-                let perDay = dayKeys.compactMap { history.days[$0]?[key] }
+                // Days with only short replies have no speed to show.
+                let perDay = dayKeys.compactMap { history.days[$0]?[key] }.filter { !$0.values.isEmpty }
                 let tps = perDay.flatMap(\.values).map(Double.init).sorted()
                 guard !tps.isEmpty, let parts = ModelKey.split(key) else { return nil }
                 let recent = byKey[key].map { Store.median($0.suffix(5).map(\.tps)) }
@@ -416,12 +463,17 @@ final class Store {
         return Date().timeIntervalSince1970 - Double(dayKeys.count - 1 - i) * 86400
     }
 
-    /// The model shown in the menu bar: pinned one, else whichever responded last.
+    typealias BarStats = (name: String, tps: Double, change: Double?)
+
+    /// The model shown in the menu bar: the pinned one, or whichever responded last while that's idle.
     /// nil once nothing has run for a while, so the bar doesn't show a stale speed.
-    var barStats: (name: String, tps: Double, change: Double?)? {
+    var barStats: BarStats? {
         let _ = clockMinute
-        let key = pinned ?? samples.max { $0.end < $1.end }?.key
-        guard let key else { return nil }
+        if let pinned, let stats = barStats(for: pinned) { return stats }
+        return samples.lazy.filter { !self.hidden.contains($0.source) }.max { $0.end < $1.end }.flatMap { barStats(for: $0.key) }
+    }
+
+    private func barStats(for key: String) -> BarStats? {
         // Find the 5 most recent samples for `key` in a single O(N) pass (no full-array filter+sort).
         var top5: [Sample] = []
         top5.reserveCapacity(6)

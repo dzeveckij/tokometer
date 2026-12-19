@@ -79,6 +79,7 @@ extension Scanner {
                     if ws.mtime > stamp { stamp = ws.mtime }
                     size &+= ws.size
                 }
+                note(.antigravity, changed: stamp)
                 if stamp < cutoffUnix {
                     cache.files[path] = nil
                     continue
@@ -145,6 +146,7 @@ extension Scanner {
         for r in results {
             guard let r else { continue }
             cache.files[r.path] = r.state
+            noteQuery(.antigravity, path: r.path, ok: r.ok)
             if r.updatedNames { anyNamesUpdated = true }
         }
         if anyNamesUpdated { refreshAgyModelNames() }
@@ -180,15 +182,6 @@ extension Scanner {
             + subdirs(t3).flatMap(subdirs)
         return variants.map { $0.appendingPathComponent("conversations") }
             .filter { var isDir: ObjCBool = false; return fm.fileExists(atPath: $0.path, isDirectory: &isDir) && isDir.boolValue }
-    }
-
-    /// Dirs added after the original app/CLI/IDE ones (see `History.newAntigravityFrom`).
-    func newAntigravityDirs() -> [URL] {
-        let gemini = antigravityRoots?.gemini ?? home.appendingPathComponent(".gemini")
-        let original = ["antigravity", "antigravity-cli", "antigravity-ide"].map {
-            gemini.appendingPathComponent($0).appendingPathComponent("conversations").standardizedFileURL.path
-        }
-        return antigravityConversationDirs().filter { !original.contains($0.standardizedFileURL.path) }
     }
 
     /// Thread-safe SQLite + zero-alloc protobuf reader for a single Antigravity conversation DB.

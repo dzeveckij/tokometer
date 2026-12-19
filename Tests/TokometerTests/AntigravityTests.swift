@@ -40,16 +40,3 @@ final class AntigravityTests: XCTestCase {
         XCTAssertEqual(s.antigravityConversationDirs(), [])
     }
 }
-
-extension AntigravityTests {
-    func testNewDirsExcludeOriginalOnes() throws {
-        for path in ["gemini/antigravity/conversations", "gemini/antigravity-ide/conversations",
-                     "gemini/antigravity-insiders/conversations", "t3/abc/antigravity-acp/conversations"] {
-            try mkdir(path)
-        }
-        let s = Tokometer.Scanner()
-        s.antigravityRoots = (root.appendingPathComponent("gemini"), root.appendingPathComponent("t3"))
-        let found = s.newAntigravityDirs().map { $0.path.replacingOccurrences(of: root.path + "/", with: "") }
-        XCTAssertEqual(Set(found), ["gemini/antigravity-insiders/conversations", "t3/abc/antigravity-acp/conversations"])
-    }
-}

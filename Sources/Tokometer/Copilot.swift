@@ -30,6 +30,7 @@ extension Scanner {
             if namePtr[0] == 0x2E, namePtr[1] == 0 || (namePtr[1] == 0x2E && namePtr[2] == 0) { continue }
             let path = sessionsPath + "/" + String(cString: namePtr) + "/events.jsonl"
             guard let info = fastStat(path) else { continue }
+            note(.copilot, changed: info.mtime, path: path)
             if info.mtime < cutoffUnix {
                 cache.files[path] = nil
                 continue

@@ -100,7 +100,7 @@ struct BarLabel: View {
 
 struct PanelView: View {
     @Environment(Store.self) private var store
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @State private var showsSettings = false
     @State private var listHeight: CGFloat = 0
     @State private var panelHeight: CGFloat = 0
     @AppStorage("panelWidth") private var savedWidth = PanelSize.width
@@ -110,48 +110,51 @@ struct PanelView: View {
 
     var body: some View {
         @Bindable var store = store
-        let stats = store.stats
+        let stats = store.stats.filter { !store.hidden.contains($0.source) }
         let width = maxListHeight == nil ? savedWidth : PanelSize.width
         let shownHeight = min(listHeight, maxListHeight ?? min(savedListHeight, PanelSize.heightRange.upperBound))
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Tokens / second").font(.headline)
-                Spacer()
-                Picker("", selection: $store.window) {
-                    ForEach(StatsWindow.allCases) { Text($0.rawValue).tag($0) }
+            if showsSettings {
+                SettingsPage { showsSettings = false }
+            } else {
+                HStack {
+                    Text("Tokens / second").font(.headline)
+                    Spacer()
+                    Picker("", selection: $store.window) {
+                        ForEach(StatsWindow.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented).labelsHidden().frame(width: 220)
                 }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 220)
-            }
 
-            if stats.isEmpty {
-                Text(store.scanning ? "Scanning logs…" : "No responses in this window.")
-                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 60)
-            }
+                if stats.isEmpty {
+                    Text(store.scanning ? "Scanning logs…" : "No responses in this window.")
+                        .foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 60)
+                }
 
-            // Grow with content, scroll once it would get taller than the chosen height.
-            ScrollView {
-                modelList(stats)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
+                // Grow with content, scroll once it would get taller than the chosen height.
+                ScrollView {
+                    modelList(stats)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
+                }
+                .frame(height: shownHeight)
             }
-            .frame(height: shownHeight)
 
             Divider()
             HStack {
-                Toggle("Model name in bar", isOn: $store.showModelInBar)
-                Spacer()
-                Toggle("Launch at login", isOn: $launchAtLogin)
-                    .onChange(of: launchAtLogin) { _, on in
-                        do { on ? try SMAppService.mainApp.register() : try SMAppService.mainApp.unregister() }
-                        catch { launchAtLogin = SMAppService.mainApp.status == .enabled }
+                VStack(alignment: .leading, spacing: 2) {
+                    StatusLine()
+                    if store.pinned != nil, !showsSettings {
+                        Text("Bar pinned · click row to unpin").font(.caption2).foregroundStyle(.secondary)
                     }
-            }
-            .toggleStyle(.checkbox).font(.caption)
-            HStack {
-                Text(footer).font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer()
+                Button { showsSettings.toggle() } label: { Image(systemName: "gearshape") }
+                    .buttonStyle(.borderless).help("Settings").accessibilityLabel("Settings")
                 Button("Quit") { NSApp.terminate(nil) }.controlSize(.small)
-                ResizeGrip(width: $savedWidth, height: $savedListHeight,
-                           shownHeight: shownHeight, contentHeight: listHeight)
+                if !showsSettings {
+                    ResizeGrip(width: $savedWidth, height: $savedListHeight,
+                               shownHeight: shownHeight, contentHeight: listHeight)
+                }
             }
         }
         .padding(14)
@@ -178,12 +181,31 @@ struct PanelView: View {
             }
         }
     }
+}
 
-    private var footer: String {
-        var s = store.pinned == nil ? "Bar follows latest model" : "Bar pinned · click row to unpin"
-        if store.importingHistory { s += " · importing 30 days of history…" }
-        else if store.scanning { s += " · scanning…" }
-        return s
+/// "Scanning…", what's wrong, or that all is well.
+struct StatusLine: View {
+    @Environment(Store.self) private var store
+
+    var body: some View {
+        let problems = store.health.filter { $0.problem != nil && !store.hidden.contains($0.source) }
+        HStack(spacing: 5) {
+            if store.importingHistory || store.scanning {
+                ProgressView().controlSize(.mini)
+                Text(store.importingHistory ? "Reading older logs…" : "Scanning…")
+            } else if let first = problems.first {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text(problems.count == 1 ? "\(first.source.label): \(first.problem!)" : "\(problems.count) tools have problems")
+            } else {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                Text("Up to date")
+            }
+        }
+        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        .help((problems.map { "\($0.source.label): \($0.problem!)" }
+            + [store.lastFullScan.map { "All logs checked at \($0.formatted(date: .omitted, time: .standard)); changes are read as they happen." }]
+                .compactMap { $0 }).joined(separator: "\n"))
+        .accessibilityElement(children: .combine)
     }
 }
 

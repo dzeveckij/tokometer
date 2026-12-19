@@ -39,15 +39,26 @@ struct ClaudePending: Codable {
 
 struct ScanCache: Codable {
     /// Bump when parsing or filtering changes so stale samples get rebuilt.
-    static let currentVersion = 6
+    static let currentVersion = 8
     var version = currentVersion
     var files: [String: FileState] = [:]
     var samples: [Sample] = []
     var agyModels: [Int: String] = [:]   // Antigravity model enum -> name
     /// Response id -> end time. Resumed/forked sessions copy old messages into new files.
     var seen: [String: Double] = [:]
+    /// The same for responses too short to measure, which only count towards history.
+    var seenShort: [String: Double] = [:]
     /// Codex thread id -> latest service tier, so sub-agent sessions can inherit their parent's.
     var threadTiers: [String: String] = [:]
+}
+
+/// What the last full scan saw of one tool's logs on disk.
+struct LogStatus: Equatable {
+    var count = 0
+    /// When the newest one changed.
+    var changed: Double = 0
+    /// Logs from the last day that couldn't be opened or queried.
+    var unreadable = 0
 }
 
 /// Only touched from Store's serial scan queue.
@@ -58,11 +69,18 @@ final class Scanner: @unchecked Sendable {
     var history = History()
     private var codexDefaultTier: String?
     private var codexConfigMtime: Double?
+    private(set) var logs: [Source: LogStatus] = [:]
+    /// Databases that couldn't be queried, and since when.
+    private var failing: [String: (source: Source, since: Double)] = [:]
+    /// How far back `importLogs` has to read; 0 = everything.
+    private var importFrom: Double = 0
+    /// Too-short responses found by the running scan, by ID.
+    private var short: [String: Sample] = [:]
     /// True until the first scan after starting without a usable cache.
     private var freshScan = true
     /// Individual responses kept; log files untouched for longer are skipped entirely.
     let lookback: TimeInterval
-    /// True for throwaway one-shot scans (backfill, `--dump`) that don't persist `cache.files`/`cache.samples`/`history`.
+    /// True for throwaway one-shot scans (log import, `--dump`) that don't persist `cache.files`/`cache.samples`/`history`.
     let ephemeral: Bool
     /// OpenCode data directory; defaults to $XDG_DATA_HOME/opencode or ~/.local/share/opencode.
     var openCodeDir: URL?
@@ -81,8 +99,10 @@ final class Scanner: @unchecked Sendable {
         self.ephemeral = ephemeral
     }
 
+    /// Where cache.json and history.json live; defaults to ~/Library/Application Support/Tokometer.
+    var supportDirOverride: URL?
     private var supportDir: URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = supportDirOverride ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Tokometer", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
@@ -116,63 +136,60 @@ final class Scanner: @unchecked Sendable {
     }
 
     func load() {
-        let savedHistory = (try? Data(contentsOf: historyURL))
-            .flatMap { try? JSONDecoder().decode(History.self, from: $0) }
-            .flatMap { $0.version == History.currentVersion ? $0 : nil }
-        if let savedHistory { history = savedHistory }
+        if let data = try? Data(contentsOf: historyURL) {
+            if let h = try? JSONDecoder().decode(History.self, from: data), h.version == History.currentVersion {
+                history = h
+            } else {
+                // Can't be read, but may hold days whose logs are gone: don't let a save overwrite it.
+                try? data.write(to: supportDir.appendingPathComponent("history-unreadable.json"), options: .atomic)
+            }
+        }
         guard let data = try? Data(contentsOf: cacheURL),
               let c = try? JSONDecoder().decode(ScanCache.self, from: data),
               c.version == ScanCache.currentVersion else { return }
         cache = c
         freshScan = false
-        if history.backfilled, history.newAntigravityBackfilled != true, history.newAntigravityFrom == nil {
-            history.newAntigravityFrom = Date().timeIntervalSince1970 - lookback
-        }
-        if history.backfilled, history.copilotBackfilled != true, history.copilotFrom == nil {
-            history.copilotFrom = Date().timeIntervalSince1970 - lookback
-        }
-        // First run with history: start it from the responses already in the cache.
-        if savedHistory == nil {
-            for s in cache.samples { history.add(s) }
-            history.updatedAt = Date().timeIntervalSince1970
-            history.coveredFrom = history.updatedAt - lookback
-        }
     }
 
-    var needsBackfill: Bool {
-        history.coveredFrom > 0
-            && (!history.backfilled || history.newAntigravityBackfilled != true || history.copilotBackfilled != true)
+    /// Whether logs have to be read again for history: a first launch, a new `History.currentImport`,
+    /// or so long since the last run that live scanning can't reach back to it.
+    var needsImport: Bool {
+        history.importVersion != History.currentImport
+            || history.updatedAt < Date().timeIntervalSince1970 - lookback
     }
 
-    /// One-time import of the `History.keepDays` before live scanning began, so 7D/30D aren't
-    /// empty on first launch. Only daily summaries are kept; the logs aren't read again.
-    func backfill() {
-        guard needsBackfill else { return }
-        let older = Scanner(lookback: Double(History.keepDays) * 86400, ephemeral: true)
-        older.antigravityRoots = antigravityRoots
+    /// Call before the first live scan. The import replaces whole days before today, so today is left
+    /// to live scanning: forget what it counted and let it start over.
+    func prepareImport() {
+        let now = Date().timeIntervalSince1970
+        // Already imported once: only the days since the last run can be missing anything.
+        importFrom = history.importVersion == History.currentImport
+            ? Calendar.current.startOfDay(for: Date(timeIntervalSince1970: history.updatedAt)).timeIntervalSince1970 : 0
+        cache = ScanCache()
+        freshScan = true
+        history.importVersion = nil   // saved with the first scan, so quitting before the import repeats it
+        history.days[History.day(now)] = nil
+        history.updatedAt = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: now)).timeIntervalSince1970
+    }
+
+    /// Fills in the days before today from the logs on disk.
+    func importLogs() {
+        guard history.importVersion != History.currentImport else { return }
+        // shortcut: reads back 5 years, which also drops broken 1970 dates; raise it in 2028.
+        let reach = Date().timeIntervalSince1970 - importFrom + 3600
+        let older = Scanner(lookback: min(reach, 5 * 365 * 86400), ephemeral: true)
+        older.home = home
+        older.openCodeDir = openCodeDir
+        older.grokHome = grokHome
+        older.piDir = piDir
+        older.ompDir = ompDir
         older.copilotHome = copilotHome
-        if !history.backfilled {
-            for s in older.scan() where s.end < history.coveredFrom { history.add(s) }
-        } else {
-            // History from before these sources were read: import only them, so nothing already
-            // counted is counted twice (and nothing whose logs are gone is lost).
-            let cutoff = Date().addingTimeInterval(-older.lookback)
-            if history.newAntigravityBackfilled != true {
-                var out: [Sample] = []
-                older.scanAntigravity(cutoff: cutoff, dirs: newAntigravityDirs(), &out)
-                let from = history.newAntigravityFrom ?? history.coveredFrom
-                for s in out where s.end < from { history.add(s) }
-            }
-            if history.copilotBackfilled != true {
-                var out: [Sample] = []
-                older.scanCopilot(cutoff: cutoff, &out)
-                let from = history.copilotFrom ?? history.coveredFrom
-                for s in out where s.end < from { history.add(s) }
-            }
-        }
-        history.backfilled = true
-        history.newAntigravityBackfilled = true
-        history.copilotBackfilled = true
+        older.antigravityRoots = antigravityRoots
+        var logged = History()
+        for s in older.scan() { logged.add(s) }
+        for s in older.short.values { logged.add(s, short: true) }
+        history.merge(logged, before: History.day(Date().timeIntervalSince1970))
+        history.importVersion = History.currentImport
         saveHistory()
     }
 
@@ -180,6 +197,7 @@ final class Scanner: @unchecked Sendable {
         let cutoff = Date().timeIntervalSince1970 - lookback
         cache.samples.removeAll { $0.end < cutoff }
         cache.seen = cache.seen.filter { $0.value >= cutoff }
+        cache.seenShort = cache.seenShort.filter { $0.value >= cutoff }
 
         // Keep persisted recentTs compact so cache.json stays small without losing active parent lookups.
         for key in cache.files.keys {
@@ -202,7 +220,7 @@ final class Scanner: @unchecked Sendable {
     }
 
     private func saveHistory() {
-        history.prune()
+        history.compact()
         if let data = try? JSONEncoder().encode(history) { try? data.write(to: historyURL, options: .atomic) }
     }
 
@@ -232,6 +250,7 @@ final class Scanner: @unchecked Sendable {
 
         var out: [Sample] = []
         codexDefaultTier = readCodexDefaultTier()
+        logs = [:]
 
         var seenKeys: Set<String>? = ephemeral ? nil : Set<String>()
         var streamJobs: [StreamJob] = []
@@ -248,6 +267,7 @@ final class Scanner: @unchecked Sendable {
             fastWalkFiles(root: root, matchName: { $0.hasSuffix(".jsonl") }) { file in
                 // Codex moves sessions into archived_sessions; key by filename so we don't double count.
                 let key = source == .codex ? "codex/" + file.name : file.path
+                note(source, changed: file.mtime, path: file.path)
                 if file.mtime < cutoffUnix {
                     staleKeys.append(key)   // dropped below unless another copy of it is still live
                     return
@@ -284,6 +304,8 @@ final class Scanner: @unchecked Sendable {
         scanGrok(cutoff: cutoff, seenKeys: &seenKeys, now: now, &out)
         scanPiAgents(cutoff: cutoff, seenKeys: &seenKeys, now: now, &out)
         scanCopilot(cutoff: cutoff, seenKeys: &seenKeys, now: now, &out)
+
+        countFailing(now: now)
 
         // Evict cache.files entries for files that were deleted from disk.
         if let seen = seenKeys {
@@ -437,7 +459,7 @@ final class Scanner: @unchecked Sendable {
         if !piEntries.isEmpty { scanPiAgentPaths(piEntries, cutoff: cutoff, now: now, &out) }
         if !copilotFiles.isEmpty { scanCopilotPaths(copilotFiles, cutoff: cutoff, now: now, &out) }
 
-        if !out.isEmpty {
+        if !out.isEmpty || !short.isEmpty {
             finishScan(out, now: now)
         }
         return out
@@ -528,10 +550,13 @@ final class Scanner: @unchecked Sendable {
     }
 
     private func resolveCodexParentTiers(_ out: inout [Sample]) {
-        for i in out.indices where out[i].tier?.hasPrefix(Scanner.parentMarker) == true {
-            let parent = String(out[i].tier!.dropFirst(Scanner.parentMarker.count))
-            out[i].tier = Scanner.normalizeTier(cache.threadTiers[parent] ?? codexDefaultTier)
+        func resolve(_ s: inout Sample) {
+            guard let tier = s.tier, tier.hasPrefix(Scanner.parentMarker) else { return }
+            let parent = String(tier.dropFirst(Scanner.parentMarker.count))
+            s.tier = Scanner.normalizeTier(cache.threadTiers[parent] ?? codexDefaultTier)
         }
+        for i in out.indices { resolve(&out[i]) }
+        for id in short.keys { resolve(&short[id]!) }
     }
 
     private func finishScan(_ out: [Sample], now: Double) {
@@ -540,8 +565,9 @@ final class Scanner: @unchecked Sendable {
             cache.samples.append(contentsOf: out)
             for s in out where !freshScan || s.end > history.updatedAt { history.add(s) }
         }
+        for s in short.values where !freshScan || s.end > history.updatedAt { history.add(s, short: true) }
+        short = [:]
         history.updatedAt = now
-        if history.coveredFrom == 0 { history.coveredFrom = now - lookback }
         freshScan = false
     }
 
@@ -854,19 +880,43 @@ final class Scanner: @unchecked Sendable {
     }
 
     func add(_ s: Sample, id: String? = nil, now: Double? = nil, _ out: inout [Sample]) {
+        let current = now ?? Date().timeIntervalSince1970
         // Below ~200 output tokens the wait for the first token dominates and the
         // measured rate says more about latency than speed, so skip those.
-        let current = now ?? Date().timeIntervalSince1970
-        guard s.tokens >= 200, s.duration > 0.2, s.tps < 5000,
-              s.end >= current - lookback else { return }
+        guard s.tokens > 0, s.end >= current - lookback else { return }
+        guard s.tokens >= 200, s.duration > 0.2, s.tps < 5000 else {
+            let id = id ?? "\(s.key)|\(s.end)|\(s.tokens)"
+            guard cache.seen[id] == nil, cache.seenShort[id] == nil else { return }
+            cache.seenShort[id] = s.end
+            short[id] = s
+            return
+        }
         if let id {
             guard cache.seen[id] == nil else { return }
             cache.seen[id] = s.end
+            short[id] = nil   // a copy in a forked session had no usable duration
         }
         out.append(s)
     }
 
     // MARK: Helpers
+
+    /// Records a log found by a full scan. Databases leave out `path` and use `noteQuery`.
+    func note(_ source: Source, changed: Double, path: String? = nil) {
+        logs[source, default: LogStatus()].count += 1
+        logs[source]!.changed = max(logs[source]!.changed, changed)
+        if let path, changed >= Date().timeIntervalSince1970 - lookback, access(path, R_OK) != 0 { logs[source]!.unreadable += 1 }
+    }
+
+    /// Databases are often locked for a while as their tool writes; they're retried, so that's no problem yet.
+    func noteQuery(_ source: Source, path: String, ok: Bool) {
+        failing[path] = ok ? nil : failing[path] ?? (source, Date().timeIntervalSince1970)
+    }
+
+    func countFailing(now: Double) {
+        failing = failing.filter { access($0.key, F_OK) == 0 }
+        for f in failing.values where now - f.since > 600 { logs[f.source, default: LogStatus()].unreadable += 1 }
+    }
 
     static func decodeJSON(_ line: UnsafeRawBufferPointer) -> [String: Any]? {
         guard let base = line.baseAddress else { return nil }

@@ -5,14 +5,27 @@ import Foundation
 struct DayStat: Codable {
     /// Speeds (t/s) of a uniform random subset of the day's responses, for medians.
     var values: [Float] = []
+    /// Responses long enough to measure a speed from, and their output tokens.
     var count = 0
     var tokens = 0
+    /// Responses too short to measure. nil, like `hours`, in days written by 1.1 and earlier.
+    var short: Int?
+    var shortTokens: Int?
+    /// Output tokens of all responses by local hour, 24 entries.
+    var hours: [Int]?
     /// Models that were asked for, when a different one answered: name -> responses.
     var requested: [String: Int]?
 
     static let cap = 500
 
-    mutating func add(_ s: Sample) {
+    mutating func add(_ s: Sample, short isShort: Bool = false) {
+        if hours == nil { hours = Array(repeating: 0, count: 24) }
+        hours![Calendar.current.component(.hour, from: Date(timeIntervalSince1970: s.end))] += s.tokens
+        if isShort {
+            short = (short ?? 0) + 1
+            shortTokens = (shortTokens ?? 0) + s.tokens
+            return
+        }
         count += 1
         tokens += s.tokens
         if let r = s.requested {
@@ -32,26 +45,20 @@ struct DayStat: Codable {
     }
 }
 
-/// Daily per-model summaries, kept for `keepDays`. Live scanning adds new responses; the
-/// time before it started is filled in once by a background backfill of the last 30 days.
+/// Daily per-model summaries, kept for good: the tools delete their logs, so old days can't always
+/// be rebuilt. Live scanning adds new responses; `Scanner.importLogs` fills in everything before today.
 struct History: Codable {
-    static let keepDays = 30
+    /// Older days keep fewer speeds, so the file stays small.
+    static let fullDays = 30, oldCap = 60
+    /// Bumping this wipes history, including days whose logs are gone. To re-read logs, bump `currentImport`.
     /// Bump when model keys change meaning (v2: split by tier and served model, v3: backfill,
     /// v4: count requested models, v5: OpenCode, v6: Grok Build, v7: pi and OMP).
     static let currentVersion = 7
     var version = currentVersion
-    /// Live scanning has counted every response that ended after this.
-    var coveredFrom: Double = 0
-    /// Whether the time before `coveredFrom` has been filled in from older logs.
-    var backfilled = false
-    /// Antigravity Insiders and T3 Code's Antigravity were added after the backfill above, so their
-    /// older responses are imported once on their own; live scanning has counted them since this.
-    /// nil in history that never had them backfilled.
-    var newAntigravityFrom: Double?
-    var newAntigravityBackfilled: Bool?
-    /// The same for GitHub Copilot, added later still.
-    var copilotFrom: Double?
-    var copilotBackfilled: Bool?
+    /// `currentImport` once every log on disk has been read into `days`. Bump that when a tool is
+    /// added or more is recorded per day; reading logs again never loses or double counts anything.
+    static let currentImport = 1
+    var importVersion: Int?
 
     /// "yyyy-MM-dd" -> model key -> stats
     var days: [String: [String: DayStat]] = [:]
@@ -59,13 +66,38 @@ struct History: Codable {
     /// anything that ended before this was already counted.
     var updatedAt: Double = 0
 
-    mutating func add(_ s: Sample) {
-        days[History.day(s.end), default: [:]][s.key, default: DayStat()].add(s)
+    mutating func add(_ s: Sample, short: Bool = false) {
+        days[History.day(s.end), default: [:]][s.key, default: DayStat()].add(s, short: short)
     }
 
-    mutating func prune() {
-        let oldest = History.day(Date().timeIntervalSince1970 - Double(History.keepDays) * 86400)
-        days = days.filter { $0.key >= oldest }
+    /// Takes over days before `today` from a history rebuilt from logs, where the logs show more.
+    /// Both only hold responses that really happened, so the fuller one is closer to the truth, and
+    /// swapping rather than adding can't count anything twice. Compared per tool, since a
+    /// response's model key depends on the tier and names known when it was read.
+    mutating func merge(_ logged: History, before today: String) {
+        func detail(_ stats: [String: DayStat]) -> (Int, Int, Int) {
+            stats.values.reduce((0, 0, 0)) { ($0.0 + $1.count, $0.1 + ($1.short ?? 0), $0.2 + ($1.hours == nil ? 0 : 1)) }
+        }
+        for (day, stats) in logged.days where day < today {
+            for source in Source.allCases {
+                let ofSource = { (key: String, _: DayStat) in ModelKey.split(key)?.source == source }
+                let new = stats.filter(ofSource), old = (days[day] ?? [:]).filter(ofSource)
+                guard detail(new) > detail(old) else { continue }
+                for key in old.keys { days[day]![key] = nil }
+                days[day, default: [:]].merge(new) { $1 }
+            }
+        }
+    }
+
+    /// Thins the speeds of older days, keeping their spread.
+    mutating func compact() {
+        let oldest = History.day(Date().timeIntervalSince1970 - Double(History.fullDays) * 86400)
+        for (day, stats) in days where day < oldest {
+            for (key, stat) in stats where stat.values.count > History.oldCap {
+                let sorted = stat.values.sorted()
+                days[day]![key]!.values = (0..<History.oldCap).map { sorted[$0 * (sorted.count - 1) / (History.oldCap - 1)] }
+            }
+        }
     }
 
     /// Day keys covering the last `n` calendar days including today, oldest first.
