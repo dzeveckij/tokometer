@@ -182,4 +182,173 @@ final class OpenCodeTests: XCTestCase {
               v2Message(created: now - 2_000, streamed: now, completed: now, output: 50, reasoning: 20)])
         XCTAssertTrue(scan(scanner()).isEmpty, "under 200 tokens the rate mostly measures latency")
     }
+
+    private func scan(_ s: Tokometer.Scanner, now: Double) -> [Sample] {
+        var out: [Sample] = []
+        var ignored: Set<String>? = nil
+        s.scanOpenCode(cutoff: Date(timeIntervalSince1970: now - s.lookback), seenKeys: &ignored, now: now, &out)
+        return out
+    }
+
+    func testV2ColdScanRespectsLookbackAndBoundaryRow() throws {
+        let db = try makeDB("""
+            CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+                time_created INTEGER, time_updated INTEGER, data TEXT);
+            """)
+        defer { sqlite3_close(db) }
+
+        let fixedNow = floor(Date().timeIntervalSince1970)
+        let lookback: TimeInterval = 3600
+        let boundaryMs = Int((fixedNow - lookback) * 1000)
+        let nowMs = Int(fixedNow * 1000)
+
+        // Row just below boundary: give it recent JSON timestamps to prove SQLite filtered it out.
+        exec(db, "INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+             ["m_old", "s1", "assistant", 1, boundaryMs - 5_000, boundaryMs - 1,
+              v2Message(created: Double(nowMs - 2_000), streamed: Double(nowMs), completed: Double(nowMs),
+                        output: 300, reasoning: 0, model: "old-model")])
+        // Exact boundary row: strict `time_updated > cutoffMs` must keep it.
+        exec(db, "INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+             ["m_boundary", "s1", "assistant", 2, boundaryMs - 2_000, boundaryMs,
+              v2Message(created: Double(boundaryMs - 2_000), streamed: Double(boundaryMs), completed: Double(boundaryMs),
+                        output: 300, reasoning: 0, model: "boundary-model")])
+        // Recent row inside lookback.
+        exec(db, "INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+             ["m_recent", "s1", "assistant", 3, nowMs - 3_000, nowMs,
+              v2Message(created: Double(nowMs - 3_000), streamed: Double(nowMs), completed: Double(nowMs),
+                        output: 400, reasoning: 0, model: "recent-model")])
+
+        let s = Tokometer.Scanner(lookback: lookback)
+        s.openCodeDir = dir
+        let found = scan(s, now: fixedNow)
+        XCTAssertEqual(Set(found.map(\.model)), ["boundary-model", "recent-model"])
+        XCTAssertEqual(s.cache.files[dir.appendingPathComponent("opencode.db").path]?.openCodeUpdated, Int64(nowMs))
+    }
+
+    func testV1ColdScanRespectsLookbackAndBoundaryRow() throws {
+        let db = try makeDB("""
+            CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER,
+                time_updated INTEGER, data TEXT);
+            """)
+        defer { sqlite3_close(db) }
+
+        let fixedNow = floor(Date().timeIntervalSince1970)
+        let lookback: TimeInterval = 3600
+        let boundaryMs = Int((fixedNow - lookback) * 1000)
+        let nowMs = Int(fixedNow * 1000)
+
+        func v1JSON(created: Int, completed: Int, model: String) -> String {
+            """
+            {"role":"assistant","modelID":"\(model)","providerID":"opencode",
+             "time":{"created":\(created),"completed":\(completed)},
+             "tokens":{"input":5,"output":300,"reasoning":0,"cache":{"read":0,"write":0}}}
+            """
+        }
+
+        // Row just below boundary with recent JSON timestamps to prove SQLite filtered it out.
+        exec(db, "INSERT INTO message VALUES (?,?,?,?,?)",
+             ["m_old", "s1", boundaryMs - 5_000, boundaryMs - 1,
+              v1JSON(created: nowMs - 2_000, completed: nowMs, model: "old-model")])
+        // Exact boundary row.
+        exec(db, "INSERT INTO message VALUES (?,?,?,?,?)",
+             ["m_boundary", "s1", boundaryMs - 2_000, boundaryMs,
+              v1JSON(created: boundaryMs - 2_000, completed: boundaryMs, model: "boundary-model")])
+        // Recent row.
+        exec(db, "INSERT INTO message VALUES (?,?,?,?,?)",
+             ["m_recent", "s1", nowMs - 3_000, nowMs,
+              v1JSON(created: nowMs - 3_000, completed: nowMs, model: "recent-model")])
+
+        let s = Tokometer.Scanner(lookback: lookback)
+        s.openCodeDir = dir
+        let found = scan(s, now: fixedNow)
+        XCTAssertEqual(Set(found.map(\.model)), ["boundary-model", "recent-model"])
+        XCTAssertEqual(s.cache.files[dir.appendingPathComponent("opencode.db").path]?.openCodeUpdated, Int64(nowMs))
+    }
+
+    func testIncrementalWatermarkWithUnsortedRows() throws {
+        let db = try makeDB("""
+            CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+                time_created INTEGER, time_updated INTEGER, data TEXT);
+            """)
+        defer { sqlite3_close(db) }
+
+        let fixedNow = floor(Date().timeIntervalSince1970)
+        let nowMs = Int(fixedNow * 1000)
+
+        // Insert rows with non-monotonic time_updated values (highest first, lowest second, middle last).
+        exec(db, "INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+             ["m_high", "s1", "assistant", 1, nowMs - 3_000, nowMs - 1_000,
+              v2Message(created: Double(nowMs - 3_000), streamed: Double(nowMs - 1_000), completed: Double(nowMs - 1_000),
+                        output: 300, reasoning: 0, model: "high-model")])
+        exec(db, "INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+             ["m_low", "s1", "assistant", 2, nowMs - 7_000, nowMs - 5_000,
+              v2Message(created: Double(nowMs - 7_000), streamed: Double(nowMs - 5_000), completed: Double(nowMs - 5_000),
+                        output: 300, reasoning: 0, model: "low-model")])
+        exec(db, "INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+             ["m_mid", "s1", "assistant", 3, nowMs - 5_000, nowMs - 3_000,
+              v2Message(created: Double(nowMs - 5_000), streamed: Double(nowMs - 3_000), completed: Double(nowMs - 3_000),
+                        output: 300, reasoning: 0, model: "mid-model")])
+
+        let s = scanner()
+        let dbPath = dir.appendingPathComponent("opencode.db").path
+        let first = scan(s, now: fixedNow)
+        XCTAssertEqual(Set(first.map(\.model)), ["high-model", "low-model", "mid-model"])
+        XCTAssertEqual(s.cache.files[dbPath]?.openCodeUpdated, Int64(nowMs - 1_000))
+
+        // Touching the DB without newer rows returns nothing.
+        try touch()
+        XCTAssertTrue(scan(s, now: fixedNow).isEmpty)
+
+        // Adding a row newer than the max watermark picks up only that row.
+        exec(db, "INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+             ["m_newer", "s1", "assistant", 4, nowMs - 2_000, nowMs,
+              v2Message(created: Double(nowMs - 2_000), streamed: Double(nowMs), completed: Double(nowMs),
+                        output: 400, reasoning: 0, model: "newer-model")])
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(10)], ofItemAtPath: dbPath)
+        let second = scan(s, now: fixedNow)
+        XCTAssertEqual(second.map(\.model), ["newer-model"])
+        XCTAssertEqual(s.cache.files[dbPath]?.openCodeUpdated, Int64(nowMs))
+    }
+
+    func testLookbackExceedingNowClampsCutoffAndZeroRowScanAdvancesWatermark() throws {
+        let db = try makeDB("""
+            CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+                time_created INTEGER, time_updated INTEGER, data TEXT);
+            """)
+        defer { sqlite3_close(db) }
+
+        let fixedNow = floor(Date().timeIntervalSince1970)
+        let nowMs = Int(fixedNow * 1000)
+        let dbPath = dir.appendingPathComponent("opencode.db").path
+
+        // Historical row near epoch (10s after 1970).
+        exec(db, "INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+             ["m_epoch", "s1", "assistant", 1, 8_000, 10_000,
+              v2Message(created: 8_000, streamed: 10_000, completed: 10_000,
+                        output: 300, reasoning: 0, model: "epoch-model")])
+
+        // Lookback larger than `now` clamps cutoffMs to 0 and preserves full-history reads.
+        let fullHistory = Tokometer.Scanner(lookback: fixedNow + 86400)
+        fullHistory.openCodeDir = dir
+        let foundAll = scan(fullHistory, now: fixedNow)
+        XCTAssertEqual(foundAll.map(\.model), ["epoch-model"])
+
+        // Cold scan with normal lookback finds zero rows, advances watermark to cutoffMs,
+        // and still picks up a new row written later.
+        let lookback: TimeInterval = 3600
+        let expectedCutoffMs = Int64((fixedNow - lookback) * 1000) - 1
+        let recent = Tokometer.Scanner(lookback: lookback)
+        recent.openCodeDir = dir
+        XCTAssertTrue(scan(recent, now: fixedNow).isEmpty)
+        XCTAssertEqual(recent.cache.files[dbPath]?.openCodeUpdated, expectedCutoffMs)
+
+        exec(db, "INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+             ["m_later", "s1", "assistant", 2, nowMs - 2_000, nowMs,
+              v2Message(created: Double(nowMs - 2_000), streamed: Double(nowMs), completed: Double(nowMs),
+                        output: 350, reasoning: 0, model: "later-model")])
+        try touch()
+        let foundLater = scan(recent, now: fixedNow)
+        XCTAssertEqual(foundLater.map(\.model), ["later-model"])
+        XCTAssertEqual(recent.cache.files[dbPath]?.openCodeUpdated, Int64(nowMs))
+    }
 }

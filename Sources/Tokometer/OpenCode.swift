@@ -123,6 +123,8 @@ extension Scanner {
         else { sqlite3_close(db); return false }
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 1000)
+        // One-shot sequential read: cap SQLite page cache to 256 KB (default is ~8 MB).
+        sqlite3_exec(db, "PRAGMA cache_size = -256", nil, nil, nil)
 
         var tables = Set<String>()
         guard query(db, "SELECT name FROM sqlite_master WHERE type = 'table'", { stmt in
@@ -131,16 +133,21 @@ extension Scanner {
 
         let sql: String
         if tables.contains("session_message") {
-            sql = "SELECT id, time_updated, data FROM session_message WHERE type = 'assistant' AND time_updated > ? ORDER BY time_updated"
+            sql = "SELECT id, time_updated, data FROM session_message WHERE type = 'assistant' AND time_updated > ?"
         } else if tables.contains("message") {
-            sql = "SELECT id, time_updated, data FROM message WHERE time_updated > ? ORDER BY time_updated"
+            sql = "SELECT id, time_updated, data FROM message WHERE time_updated > ?"
         } else {
             return true   // not an OpenCode sessions database
         }
 
         // Messages are rewritten while streaming and their time_updated moves forward when they
         // finish, so reading everything updated after the newest row seen picks each up once done.
-        var newest = st.openCodeUpdated ?? 0
+        // Bound cold scans by lookback (-1 ms so strict `>` keeps exact boundary rows).
+        let cutoffSeconds = now - lookback
+        let cutoffMs: Int64 = cutoffSeconds > 0
+            ? max(0, Int64((cutoffSeconds * 1000).rounded(.down)) - 1)
+            : 0
+        var newest = max(st.openCodeUpdated ?? 0, cutoffMs)
         let ok = query(db, sql, bind: newest) { stmt in
             autoreleasepool {
                 newest = max(newest, sqlite3_column_int64(stmt, 1))
