@@ -258,13 +258,18 @@ final class Scanner: @unchecked Sendable {
         var claimedKeys = Set<String>()
         var staleKeys: [String] = []
 
+        let codexSessionsRoot = home.appendingPathComponent(".codex/sessions").path
+        let codexMinDate = Scanner.codexMinDate(cutoff: cutoff)
         let roots: [(String, Source)] = [
             (home.appendingPathComponent(".claude/projects").path, .claude),
-            (home.appendingPathComponent(".codex/sessions").path, .codex),
+            (codexSessionsRoot, .codex),
             (home.appendingPathComponent(".codex/archived_sessions").path, .codex),
         ]
         for (root, source) in roots {
-            fastWalkFiles(root: root, matchName: { $0.hasSuffix(".jsonl") }) { file in
+            let shouldDescend: ((String, String, Int) -> Bool)? = root == codexSessionsRoot ? { path, dirName, depth in
+                Scanner.shouldDescendCodexDir(path: path, dirName: dirName, depth: depth, minDate: codexMinDate)
+            } : nil
+            fastWalkFiles(root: root, shouldDescend: shouldDescend, matchName: { $0.hasSuffix(".jsonl") }) { file in
                 // Codex moves sessions into archived_sessions; key by filename so we don't double count.
                 let key = source == .codex ? "codex/" + file.name : file.path
                 note(source, changed: file.mtime, path: file.path)
@@ -900,6 +905,66 @@ final class Scanner: @unchecked Sendable {
     }
 
     // MARK: Helpers
+
+    /// Conservative day buffer subtracted from `cutoff` when pruning `.codex/sessions/YYYY/MM/DD` directories,
+    /// accounting for timezone differences and long-running/resumed multi-day sessions.
+    static let codexDateBufferDays = 7
+
+    /// Computes the minimum UTC `(year, month, day)` retained when walking `.codex/sessions`.
+    static func codexMinDate(cutoff: Date, bufferDays: Int = codexDateBufferDays) -> (year: Int, month: Int, day: Int) {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let minDate = cutoff.addingTimeInterval(-Double(bufferDays) * 86400)
+        let comps = cal.dateComponents([.year, .month, .day], from: minDate)
+        return (comps.year ?? 0, comps.month ?? 1, comps.day ?? 1)
+    }
+
+    /// Prunes `.codex/sessions` `YYYY`, `YYYY/MM`, and `YYYY/MM/DD` directories strictly older than `minDate`.
+    /// Returns `true` for any non-numeric, malformed, or unexpected directory layout so custom dirs are never dropped.
+    static func shouldDescendCodexDir(
+        path: String,
+        dirName: String,
+        depth: Int,
+        minDate: (year: Int, month: Int, day: Int)
+    ) -> Bool {
+        switch depth {
+        case 0:
+            guard let year = parseExactDigits(dirName[...], length: 4) else { return true }
+            return year >= minDate.year
+        case 1:
+            guard let comps = trailingPathComponents(path, count: 2),
+                  let year = parseExactDigits(comps[0], length: 4),
+                  let month = parseExactDigits(comps[1], length: 2),
+                  (1...12).contains(month) else { return true }
+            return (year, month) >= (minDate.year, minDate.month)
+        case 2:
+            guard let comps = trailingPathComponents(path, count: 3),
+                  let year = parseExactDigits(comps[0], length: 4),
+                  let month = parseExactDigits(comps[1], length: 2),
+                  let day = parseExactDigits(comps[2], length: 2),
+                  (1...12).contains(month), (1...31).contains(day) else { return true }
+            return (year, month, day) >= (minDate.year, minDate.month, minDate.day)
+        default:
+            return true
+        }
+    }
+
+    private static func parseExactDigits(_ s: Substring, length: Int) -> Int? {
+        let utf8 = s.utf8
+        guard utf8.count == length else { return nil }
+        var value = 0
+        for byte in utf8 {
+            guard byte >= 48, byte <= 57 else { return nil }
+            value = value * 10 + Int(byte - 48)
+        }
+        return value
+    }
+
+    private static func trailingPathComponents(_ path: String, count: Int) -> [Substring]? {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: true)
+        guard parts.count >= count else { return nil }
+        return Array(parts.suffix(count))
+    }
 
     /// Records a log found by a full scan. Databases leave out `path` and use `noteQuery`.
     func note(_ source: Source, changed: Double, path: String? = nil) {

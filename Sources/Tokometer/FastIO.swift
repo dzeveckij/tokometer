@@ -420,10 +420,10 @@ struct DiscoveredFile {
 }
 
 /// Recursively walks `root` using POSIX opendir/readdir, calling `stat` ONLY on files matching `matchName`.
-/// Skips hidden files/directories (leading '.'). `shouldDescend(dirName, depth)` can prune entire subtrees (e.g. old Codex YYYY/MM/DD dirs).
+/// Skips hidden files/directories (leading '.'). `shouldDescend(path, dirName, depth)` can prune entire subtrees (e.g. old Codex YYYY/MM/DD dirs).
 func fastWalkFiles(
     root: String,
-    shouldDescend: ((_ dirName: String, _ depth: Int) -> Bool)? = nil,
+    shouldDescend: ((_ path: String, _ dirName: String, _ depth: Int) -> Bool)? = nil,
     matchName: (_ fileName: String) -> Bool,
     visit: (_ file: DiscoveredFile) -> Void
 ) {
@@ -439,8 +439,9 @@ func fastWalkFiles(
             let dType = ent.pointee.d_type
             let name = String(cString: namePtr)
             if dType == DT_DIR {
-                if shouldDescend?(name, depth) ?? true {
-                    stack.append((dirPath + "/" + name, depth + 1))
+                let full = dirPath + "/" + name
+                if shouldDescend?(full, name, depth) ?? true {
+                    stack.append((full, depth + 1))
                 }
             } else if dType == DT_REG {
                 if matchName(name) {
@@ -455,7 +456,7 @@ func fastWalkFiles(
                 guard lstat(full, &sb) == 0 else { continue }
                 let mode = sb.st_mode & S_IFMT
                 if mode == S_IFDIR {
-                    if shouldDescend?(name, depth) ?? true {
+                    if shouldDescend?(full, name, depth) ?? true {
                         stack.append((full, depth + 1))
                     }
                 } else if mode == S_IFREG, matchName(name) {

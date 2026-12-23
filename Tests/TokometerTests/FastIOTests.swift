@@ -155,11 +155,18 @@ final class FastIOTests: XCTestCase {
         ].joined(separator: "\n") + "\n"
     }
 
+    private func codexDatePath(_ t: Double) -> String {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let c = cal.dateComponents([.year, .month, .day], from: Date(timeIntervalSince1970: t))
+        return String(format: "%04d/%02d/%02d", c.year ?? 0, c.month ?? 1, c.day ?? 1)
+    }
+
     func testFullScanReadsCodexSessionOnceWhenInBothDirs() throws {
         let home = try makeHome()
         defer { try? FileManager.default.removeItem(at: home) }
         let now = Date().timeIntervalSince1970
-        let live = home.appendingPathComponent(".codex/sessions/2026/12/11")
+        let live = home.appendingPathComponent(".codex/sessions/\(codexDatePath(now))")
         let archived = home.appendingPathComponent(".codex/archived_sessions")
         try FileManager.default.createDirectory(at: live, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: archived, withIntermediateDirectories: true)
@@ -177,7 +184,7 @@ final class FastIOTests: XCTestCase {
         let home = try makeHome()
         defer { try? FileManager.default.removeItem(at: home) }
         let now = Date().timeIntervalSince1970
-        let live = home.appendingPathComponent(".codex/sessions/2026/12/11")
+        let live = home.appendingPathComponent(".codex/sessions/\(codexDatePath(now))")
         let archived = home.appendingPathComponent(".codex/archived_sessions")
         try FileManager.default.createDirectory(at: live, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: archived, withIntermediateDirectories: true)
@@ -196,6 +203,116 @@ final class FastIOTests: XCTestCase {
         XCTAssertEqual(scanner.scan(dirtyPaths: [old.path, new.path]).count, 0)
         XCTAssertEqual(scanner.cache.files["codex/rollout-b.jsonl"]?.offset, offset)
         XCTAssertEqual(scanner.scan().count, 0)   // the next full sweep doesn't count it again
+    }
+
+    func testCodexShouldDescendPrunesOldDatesAndHandlesBoundaries() {
+        let root = "/tmp/.codex/sessions"
+
+        // Year boundary: cutoff 2026-01-01T12:00:00Z with 7-day buffer -> minDate = (2025, 12, 25)
+        let jan1 = Date(timeIntervalSince1970: parseISO("2026-01-01T12:00:00Z")!)
+        let yearBoundaryMin = Tokometer.Scanner.codexMinDate(cutoff: jan1, bufferDays: 7)
+        XCTAssertEqual(yearBoundaryMin.year, 2025)
+        XCTAssertEqual(yearBoundaryMin.month, 12)
+        XCTAssertEqual(yearBoundaryMin.day, 25)
+
+        // Depth 0: YYYY
+        XCTAssertFalse(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2024", dirName: "2024", depth: 0, minDate: yearBoundaryMin))
+        XCTAssertTrue(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2025", dirName: "2025", depth: 0, minDate: yearBoundaryMin))
+        XCTAssertTrue(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2026", dirName: "2026", depth: 0, minDate: yearBoundaryMin))
+
+        // Depth 1: YYYY/MM across year boundary
+        XCTAssertFalse(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2025/11", dirName: "11", depth: 1, minDate: yearBoundaryMin))
+        XCTAssertTrue(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2025/12", dirName: "12", depth: 1, minDate: yearBoundaryMin))
+        XCTAssertTrue(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2026/01", dirName: "01", depth: 1, minDate: yearBoundaryMin))
+
+        // Depth 2: YYYY/MM/DD across year boundary
+        XCTAssertFalse(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2025/12/24", dirName: "24", depth: 2, minDate: yearBoundaryMin))
+        XCTAssertTrue(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2025/12/25", dirName: "25", depth: 2, minDate: yearBoundaryMin))
+        XCTAssertTrue(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2025/12/31", dirName: "31", depth: 2, minDate: yearBoundaryMin))
+        XCTAssertTrue(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2026/01/01", dirName: "01", depth: 2, minDate: yearBoundaryMin))
+
+        // Month boundary: cutoff 2026-03-02T00:00:00Z with 3-day buffer -> minDate = (2026, 2, 27)
+        let mar2 = Date(timeIntervalSince1970: parseISO("2026-03-02T00:00:00Z")!)
+        let monthBoundaryMin = Tokometer.Scanner.codexMinDate(cutoff: mar2, bufferDays: 3)
+        XCTAssertEqual(monthBoundaryMin.year, 2026)
+        XCTAssertEqual(monthBoundaryMin.month, 2)
+        XCTAssertEqual(monthBoundaryMin.day, 27)
+        XCTAssertFalse(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2026/01", dirName: "01", depth: 1, minDate: monthBoundaryMin))
+        XCTAssertTrue(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2026/02", dirName: "02", depth: 1, minDate: monthBoundaryMin))
+        XCTAssertFalse(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2026/02/26", dirName: "26", depth: 2, minDate: monthBoundaryMin))
+        XCTAssertTrue(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2026/02/28", dirName: "28", depth: 2, minDate: monthBoundaryMin))
+        XCTAssertTrue(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2026/03/01", dirName: "01", depth: 2, minDate: monthBoundaryMin))
+
+        // Non-numeric, malformed, and deeper custom directories are never dropped
+        XCTAssertTrue(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/custom", dirName: "custom", depth: 0, minDate: yearBoundaryMin))
+        XCTAssertTrue(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/custom/01", dirName: "01", depth: 1, minDate: yearBoundaryMin))
+        XCTAssertTrue(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/custom/01/01", dirName: "01", depth: 2, minDate: yearBoundaryMin))
+        XCTAssertTrue(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2025/notes", dirName: "notes", depth: 1, minDate: yearBoundaryMin))
+        XCTAssertTrue(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2025/12/extra", dirName: "extra", depth: 2, minDate: yearBoundaryMin))
+        XCTAssertTrue(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2025/13", dirName: "13", depth: 1, minDate: yearBoundaryMin))
+        XCTAssertTrue(Tokometer.Scanner.shouldDescendCodexDir(path: "\(root)/2025/12/31/nested", dirName: "nested", depth: 3, minDate: yearBoundaryMin))
+    }
+
+    func testFastWalkFilesPrunesCodexDateDirectories() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walk-prune-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let paths = [
+            "2024/12/31/old-year.jsonl",
+            "2025/11/30/old-month.jsonl",
+            "2025/12/24/old-day.jsonl",
+            "2025/12/25/min-day.jsonl",
+            "2025/12/31/year-end.jsonl",
+            "2026/01/01/new-year.jsonl",
+            "custom/01/01/custom.jsonl",
+        ]
+        for rel in paths {
+            let fileURL = dir.appendingPathComponent(rel)
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "{}\n".write(to: fileURL, atomically: true, encoding: .utf8)
+        }
+
+        let minDate = (year: 2025, month: 12, day: 25)
+        var visitedDirs: [String] = []
+        var found: [String] = []
+        fastWalkFiles(
+            root: dir.path,
+            shouldDescend: { path, dirName, depth in
+                let keep = Tokometer.Scanner.shouldDescendCodexDir(path: path, dirName: dirName, depth: depth, minDate: minDate)
+                if keep { visitedDirs.append(dirName) }
+                return keep
+            },
+            matchName: { $0.hasSuffix(".jsonl") }
+        ) { file in
+            found.append(file.name)
+        }
+
+        XCTAssertEqual(Set(found), ["min-day.jsonl", "year-end.jsonl", "new-year.jsonl", "custom.jsonl"])
+        XCTAssertFalse(visitedDirs.contains("2024"))
+        XCTAssertFalse(visitedDirs.contains("11"))
+        XCTAssertFalse(visitedDirs.contains("24"))
+    }
+
+    func testFullScanSkipsExpiredCodexDateFolders() throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date().timeIntervalSince1970
+
+        let expired = home.appendingPathComponent(".codex/sessions/2020/01/01")
+        let recent = home.appendingPathComponent(".codex/sessions/\(codexDatePath(now))")
+        try FileManager.default.createDirectory(at: expired, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: recent, withIntermediateDirectories: true)
+
+        // Even with a fresh mtime and recent timestamps inside, an expired date folder is pruned by default lookback.
+        try codexSession(now).write(to: expired.appendingPathComponent("rollout-expired.jsonl"), atomically: true, encoding: .utf8)
+        try codexSession(now).write(to: recent.appendingPathComponent("rollout-recent.jsonl"), atomically: true, encoding: .utf8)
+
+        let scanner = Tokometer.Scanner()
+        scanner.home = home
+        let samples = scanner.scan()
+        XCTAssertEqual(samples.filter { $0.source == .codex }.count, 1)
+        XCTAssertNotNil(scanner.cache.files["codex/rollout-recent.jsonl"])
+        XCTAssertNil(scanner.cache.files["codex/rollout-expired.jsonl"])
     }
 
     func testDirtyScanIgnoresHiddenPathsLikeFullScan() throws {
