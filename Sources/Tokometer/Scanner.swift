@@ -21,6 +21,7 @@ struct FileState: Codable {
     // Antigravity (SQLite)
     var stamp: Double?
     var agyLastIdx: Int?
+    var agyLastGenIdx: Int64?
     /// Model names logged in this conversation: enum -> name -> count.
     var agyNames: [Int: [String: Int]]?
 
@@ -93,6 +94,9 @@ final class Scanner: @unchecked Sendable {
     var copilotHome: URL?
     /// Antigravity roots; default ~/.gemini and ~/.t3/userdata/providers/antigravity.
     var antigravityRoots: (gemini: URL, t3: URL)?
+    /// Internal counters for verifying incremental Antigravity gen_metadata reads and refreshes.
+    var agyGenMetadataRowsRead = 0
+    var agyModelNameRefreshes = 0
 
     init(lookback: TimeInterval = 86400, ephemeral: Bool = false) {
         self.lookback = lookback

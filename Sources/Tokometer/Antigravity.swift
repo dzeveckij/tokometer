@@ -41,7 +41,9 @@ extension Scanner {
         let steps: [RawAgyStep]
         let served: [String: String]
         let servedAt: [Int64: String]
-        let updatedNames: Bool
+        let replacedNames: Bool
+        let addedNames: [(Int, String)]
+        let genRowsRead: Int
         let ok: Bool
     }
 
@@ -132,12 +134,13 @@ extension Scanner {
                 let i = order[slot]
                 let job = jobs[i]
                 var st = job.state
-                let (steps, served, servedAt, updatedNames, ok) = Scanner.readAntigravityDB(path: job.path, &st)
+                let (steps, served, servedAt, replacedNames, addedNames, genRowsRead, ok) = Scanner.readAntigravityDB(path: job.path, &st)
                 if ok { st.stamp = job.stamp }
                 ptr[i] = AgyDBResult(
                     path: job.path, stamp: job.stamp, state: st,
                     steps: steps, served: served, servedAt: servedAt,
-                    updatedNames: updatedNames, ok: ok
+                    replacedNames: replacedNames, addedNames: addedNames,
+                    genRowsRead: genRowsRead, ok: ok
                 )
             }
         }
@@ -147,7 +150,10 @@ extension Scanner {
             guard let r else { continue }
             cache.files[r.path] = r.state
             noteQuery(.antigravity, path: r.path, ok: r.ok)
-            if r.updatedNames { anyNamesUpdated = true }
+            agyGenMetadataRowsRead += r.genRowsRead
+            if r.replacedNames || r.addedNames.contains(where: { cache.agyModels[$0.0] != $0.1 }) {
+                anyNamesUpdated = true
+            }
         }
         if anyNamesUpdated { refreshAgyModelNames() }
 
@@ -188,10 +194,10 @@ extension Scanner {
     /// Queries `steps` first so WAL touches without new completed step_type=15 rows skip `gen_metadata` entirely.
     private static func readAntigravityDB(
         path: String, _ st: inout FileState
-    ) -> (steps: [RawAgyStep], served: [String: String], servedAt: [Int64: String], updatedNames: Bool, ok: Bool) {
+    ) -> (steps: [RawAgyStep], served: [String: String], servedAt: [Int64: String], replacedNames: Bool, addedNames: [(Int, String)], genRowsRead: Int, ok: Bool) {
         var db: OpaquePointer?
         guard sqlite3_open_v2("file:\(path)?mode=ro", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK
-        else { sqlite3_close(db); return ([], [:], [:], false, false) }
+        else { sqlite3_close(db); return ([], [:], [:], false, [], 0, false) }
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 1000)
         // One-shot sequential read: cap SQLite page cache to 256 KB per worker connection (default is ~8 MB).
@@ -216,33 +222,109 @@ extension Scanner {
             }
             return true
         }
+        guard stepsOK else {
+            return ([], [:], [:], false, [], 0, false)
+        }
         // Fast bailout: WAL changed (e.g. non-step-15 or still streaming) and we already have this DB's enum names.
         if rawSteps.isEmpty && st.agyNames != nil {
             st.agyLastIdx = lastDone
-            return ([], [:], [:], false, stepsOK)
+            return ([], [:], [:], false, [], 0, true)
         }
 
+        let prevGenIdx = st.agyLastGenIdx
+        let fullGenScan = prevGenIdx == nil
+        let hadPrevNames = st.agyNames != nil
+        let afterGen = prevGenIdx ?? -1
+        var lastGenIdx = prevGenIdx
+        var genRowsRead = 0
         var served: [String: String] = [:]
         var servedAt: [Int64: String] = [:]
-        var names: [Int: [String: Int]] = [:]
-        let namesOK = forEachAgyRow(db, "SELECT idx, data FROM gen_metadata", bind: nil) { stmt in
+        var names: [Int: [String: Int]] = fullGenScan ? [:] : (st.agyNames ?? [:])
+        var addedNames: [(Int, String)] = []
+
+        let namesOK = forEachAgyRow(
+            db,
+            "SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx",
+            bind: afterGen
+        ) { stmt in
+            genRowsRead += 1
+            let rowIdx = sqlite3_column_int64(stmt, 0)
+            if let current = lastGenIdx {
+                if rowIdx > current { lastGenIdx = rowIdx }
+            } else {
+                lastGenIdx = rowIdx
+            }
             guard let ptr = sqlite3_column_blob(stmt, 1) else { return true }
             let gen = PBView(base: ptr.assumingMemoryBound(to: UInt8.self), count: Int(sqlite3_column_bytes(stmt, 1)))
-            let rowIdx = sqlite3_column_int64(stmt, 0)
-            decodeGenMetadata(gen, idx: rowIdx, served: &served, servedAt: &servedAt, names: &names)
+            decodeGenMetadata(gen, idx: rowIdx, served: &served, servedAt: &servedAt, names: &names, addedNames: &addedNames)
             return true
         }
-        if namesOK {
-            st.agyLastIdx = lastDone
-            st.agyNames = names
-            return (rawSteps, served, servedAt, true, stepsOK)
+        guard namesOK else {
+            return ([], [:], [:], false, [], genRowsRead, false)
         }
-        return ([], [:], [:], false, false)
+
+        // If a gen_metadata row was pre-written while its step was still streaming, its idx may be at or below
+        // prevGenIdx. Fetch only those missing rows to fill served/servedAt without re-counting names.
+        if let prevGenIdx, !rawSteps.isEmpty {
+            var missingGenIdxs = Set<Int64>()
+            for step in rawSteps {
+                if let rid = step.responseId, served[rid] != nil { continue }
+                if let genIdx = step.generation, genIdx <= prevGenIdx, servedAt[genIdx] == nil {
+                    missingGenIdxs.insert(genIdx)
+                }
+            }
+            for genIdx in missingGenIdxs.sorted() {
+                let lookupOK = forEachAgyRow(db, "SELECT idx, data FROM gen_metadata WHERE idx = ?", bind: genIdx) { stmt in
+                    genRowsRead += 1
+                    guard let ptr = sqlite3_column_blob(stmt, 1) else { return true }
+                    let gen = PBView(base: ptr.assumingMemoryBound(to: UInt8.self), count: Int(sqlite3_column_bytes(stmt, 1)))
+                    let rowIdx = sqlite3_column_int64(stmt, 0)
+                    _ = decodeGenMetadataServed(gen, idx: rowIdx, served: &served, servedAt: &servedAt)
+                    return true
+                }
+                guard lookupOK else {
+                    return ([], [:], [:], false, [], genRowsRead, false)
+                }
+            }
+
+            var unmatchedResponseIds = Set<String>()
+            for step in rawSteps where step.generation == nil {
+                if let rid = step.responseId, served[rid] == nil {
+                    unmatchedResponseIds.insert(rid)
+                }
+            }
+            if !unmatchedResponseIds.isEmpty {
+                let fallbackOK = forEachAgyRow(
+                    db,
+                    "SELECT idx, data FROM gen_metadata WHERE idx <= ? ORDER BY idx DESC",
+                    bind: prevGenIdx
+                ) { stmt in
+                    genRowsRead += 1
+                    guard let ptr = sqlite3_column_blob(stmt, 1) else { return true }
+                    let gen = PBView(base: ptr.assumingMemoryBound(to: UInt8.self), count: Int(sqlite3_column_bytes(stmt, 1)))
+                    let rowIdx = sqlite3_column_int64(stmt, 0)
+                    if let rid = decodeGenMetadataServed(gen, idx: rowIdx, served: &served, servedAt: &servedAt) {
+                        unmatchedResponseIds.remove(rid)
+                    }
+                    return !unmatchedResponseIds.isEmpty
+                }
+                guard fallbackOK else {
+                    return ([], [:], [:], false, [], genRowsRead, false)
+                }
+            }
+        }
+
+        st.agyLastIdx = lastDone
+        st.agyLastGenIdx = lastGenIdx
+        st.agyNames = names
+        let replacedNames = fullGenScan && (hadPrevNames || !names.isEmpty)
+        return (rawSteps, served, servedAt, replacedNames, addedNames, genRowsRead, true)
     }
 
     /// The same enum is sometimes logged under an alias ("gemini-3.8-flash-high" / "gemini-4-cp");
     /// label it by its most common name across all conversations.
     private func refreshAgyModelNames() {
+        agyModelNameRefreshes += 1
         var totals: [Int: [String: Int]] = [:]
         for st in cache.files.values {
             for (id, counts) in st.agyNames ?? [:] {
@@ -347,7 +429,8 @@ extension Scanner {
         idx: Int64,
         served: inout [String: String],
         servedAt: inout [Int64: String],
-        names: inout [Int: [String: Int]]
+        names: inout [Int: [String: Int]],
+        addedNames: inout [(Int, String)]
     ) {
         var runView: PBView?
         var cfgView: PBView?
@@ -358,23 +441,7 @@ extension Scanner {
         }
 
         if let runView {
-            var infoView: PBView?
-            var modelView: PBView?
-            runView.forEachField { field, wire, _, bytes in
-                guard wire == 2 else { return }
-                if field == 4, infoView == nil { infoView = bytes }
-                else if field == 19, modelView == nil { modelView = bytes }
-            }
-            if let model = modelView?.utf8String() {
-                servedAt[idx] = model
-                if let infoView {
-                    var ridView: PBView?
-                    infoView.forEachField { field, wire, _, bytes in
-                        if field == 11, wire == 2, ridView == nil { ridView = bytes }
-                    }
-                    if let rid = ridView?.utf8String() { served[rid] = model }
-                }
-            }
+            _ = decodeGenRun(runView, idx: idx, served: &served, servedAt: &servedAt)
         }
 
         if let cfgView {
@@ -385,9 +452,50 @@ extension Scanner {
                 else if field == 28, wire == 2, nameView == nil { nameView = bytes }
             }
             if let id = idVal, let name = nameView?.utf8String() {
-                names[Int(truncatingIfNeeded: id), default: [:]][name, default: 0] += 1
+                let modelEnum = Int(truncatingIfNeeded: id)
+                names[modelEnum, default: [:]][name, default: 0] += 1
+                addedNames.append((modelEnum, name))
             }
         }
+    }
+
+    private static func decodeGenMetadataServed(
+        _ gen: PBView,
+        idx: Int64,
+        served: inout [String: String],
+        servedAt: inout [Int64: String]
+    ) -> String? {
+        var runView: PBView?
+        gen.forEachField { field, wire, _, bytes in
+            if field == 1, wire == 2, runView == nil { runView = bytes }
+        }
+        guard let runView else { return nil }
+        return decodeGenRun(runView, idx: idx, served: &served, servedAt: &servedAt)
+    }
+
+    private static func decodeGenRun(
+        _ runView: PBView,
+        idx: Int64,
+        served: inout [String: String],
+        servedAt: inout [Int64: String]
+    ) -> String? {
+        var infoView: PBView?
+        var modelView: PBView?
+        runView.forEachField { field, wire, _, bytes in
+            guard wire == 2 else { return }
+            if field == 4, infoView == nil { infoView = bytes }
+            else if field == 19, modelView == nil { modelView = bytes }
+        }
+        guard let model = modelView?.utf8String() else { return nil }
+        servedAt[idx] = model
+        guard let infoView else { return nil }
+        var ridView: PBView?
+        infoView.forEachField { field, wire, _, bytes in
+            if field == 11, wire == 2, ridView == nil { ridView = bytes }
+        }
+        guard let rid = ridView?.utf8String() else { return nil }
+        served[rid] = model
+        return rid
     }
 
     private static func decodeTimestamp(_ view: PBView) -> Double? {
