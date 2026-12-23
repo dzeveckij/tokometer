@@ -55,15 +55,39 @@ struct SourceHealth: Identifiable {
     let problem: String?
     var id: Source { source }
 
-    static func all(logs: [Source: LogStatus], history: History, now: Double) -> [SourceHealth] {
-        Source.allCases.compactMap { source in
-            let lastDay = history.days.filter { $0.value.keys.contains { ModelKey.split($0)?.source == source } }.keys.max()
+    /// Latest history day per source in a single descending pass, exiting early once all sources are found.
+    static func latestDays(in history: History) -> [Source: String] {
+        var latest: [Source: String] = [:]
+        let totalSources = Source.allCases.count
+        latest.reserveCapacity(totalSources)
+        for day in history.days.keys.sorted(by: >) {
+            guard let models = history.days[day] else { continue }
+            for key in models.keys {
+                if let source = ModelKey.split(key)?.source, latest[source] == nil {
+                    latest[source] = day
+                    if latest.count == totalSources { return latest }
+                }
+            }
+        }
+        return latest
+    }
+
+    static func all(
+        logs: [Source: LogStatus],
+        history: History,
+        now: Double,
+        latestDays precomputedLatestDays: [Source: String]? = nil
+    ) -> [SourceHealth] {
+        let latest = precomputedLatestDays ?? latestDays(in: history)
+        let yesterday = History.day(now - 86400)
+        return Source.allCases.compactMap { source in
+            let lastDay = latest[source]
             guard logs[source] != nil || lastDay != nil else { return nil }
             let status = logs[source] ?? LogStatus()
             var problem: String?
             if status.unreadable > 0 {
                 problem = "\(status.unreadable) recent log\(status.unreadable == 1 ? "" : "s") can't be read"
-            } else if now - status.changed < 86400, now - status.changed > 600, (lastDay ?? "") < History.day(now - 86400) {
+            } else if now - status.changed < 86400, now - status.changed > 600, (lastDay ?? "") < yesterday {
                 // Most likely the tool changed its log format. Ten minutes leave time for a first reply.
                 problem = "logs changed, but no replies found in them"
             }
@@ -97,10 +121,25 @@ final class Store {
     }
     private(set) var scanning = false
     private(set) var importingHistory = false
-    private(set) var logs: [Source: LogStatus] = [:]
+    private(set) var logs: [Source: LogStatus] = [:] {
+        didSet { logsRevision &+= 1 }
+    }
     private(set) var lastFullScan: Date?
     var health: [SourceHealth] {
-        SourceHealth.all(logs: logs, history: history, now: Date().timeIntervalSince1970)
+        // Touch observable properties so SwiftUI tracks dependencies accurately on cache hits.
+        let _ = logs.count
+        let _ = history.updatedAt
+        let minute = clockMinute
+        let cacheKey = (historyRevision, logsRevision, minute)
+        if let existing = cachedHealthKey, existing == cacheKey {
+            return cachedHealth
+        }
+
+        let latest = latestDaysBySource()
+        let result = SourceHealth.all(logs: logs, history: history, now: nowProvider(), latestDays: latest)
+        cachedHealthKey = cacheKey
+        cachedHealth = result
+        return result
     }
     /// Bumped at most once per minute so rolling windows & 30-min bar expiry stay fresh without 5s churn.
     private(set) var clockMinute: Int = Int(Date().timeIntervalSince1970 / 60)
@@ -154,11 +193,17 @@ final class Store {
     // Memoization caches (MainActor-only)
     @ObservationIgnored private var dataRevision: UInt64 = 0
     @ObservationIgnored private var historyRevision: UInt64 = 0
+    @ObservationIgnored private var logsRevision: UInt64 = 0
     @ObservationIgnored private var cachedUsualRev: UInt64 = .max
     @ObservationIgnored private var cachedUsualDay: String = ""
     @ObservationIgnored private var cachedUsual: [String: Double] = [:]
     @ObservationIgnored private var cachedStatsKey: (UInt64, StatsWindow, Int)?
     @ObservationIgnored private var cachedStats: [ModelStats] = []
+    @ObservationIgnored private var cachedLastDayRev: UInt64 = .max
+    @ObservationIgnored private var cachedLastDay: [Source: String] = [:]
+    @ObservationIgnored private var cachedHealthKey: (UInt64, UInt64, Int)?
+    @ObservationIgnored private var cachedHealth: [SourceHealth] = []
+    @ObservationIgnored var nowProvider: () -> Double = { Date().timeIntervalSince1970 }
 
     nonisolated private static let fullScanInterval: TimeInterval = 120
     nonisolated private static let saveDebounceInterval: TimeInterval = 30
@@ -204,6 +249,16 @@ final class Store {
         history = scanner.history
         persistCollapsed = false
         self.collapsed = collapsed
+    }
+
+    func setStateForTesting(
+        logs: [Source: LogStatus]? = nil,
+        history: History? = nil,
+        clockMinute: Int? = nil
+    ) {
+        if let logs { self.logs = logs }
+        if let history { self.history = history }
+        if let clockMinute { self.clockMinute = clockMinute }
     }
 
     func refresh() {
@@ -454,6 +509,18 @@ final class Store {
         cachedUsualRev = historyRevision
         cachedUsualDay = today
         cachedUsual = computed
+        return computed
+    }
+
+    /// Latest history day per source, cached by `historyRevision` so log/clock changes don't rescan history.
+    private func latestDaysBySource() -> [Source: String] {
+        let _ = history.updatedAt
+        if cachedLastDayRev == historyRevision {
+            return cachedLastDay
+        }
+        let computed = SourceHealth.latestDays(in: history)
+        cachedLastDayRev = historyRevision
+        cachedLastDay = computed
         return computed
     }
 

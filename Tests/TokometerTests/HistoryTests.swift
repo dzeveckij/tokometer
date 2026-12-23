@@ -128,9 +128,137 @@ final class HistoryTests: XCTestCase {
         XCTAssertNil(problem(changed: 3600, lastReply: 0))
         XCTAssertNil(problem(changed: 60, lastReply: nil))             // first prompt just sent
         XCTAssertNil(problem(changed: 5 * 86400, lastReply: 5))        // not used lately
-        XCTAssertNotNil(problem(changed: 3600, lastReply: 5))          // written to, but nothing understood
-        XCTAssertNotNil(problem(changed: 3600, unreadable: 1, lastReply: 0))
+        XCTAssertEqual(problem(changed: 3600, lastReply: 5), "logs changed, but no replies found in them")
+        XCTAssertEqual(problem(changed: 3600, unreadable: 1, lastReply: 0), "1 recent log can't be read")
+        XCTAssertEqual(problem(changed: 3600, unreadable: 2, lastReply: 0), "2 recent logs can't be read")
         XCTAssertTrue(SourceHealth.all(logs: [:], history: History(), now: now).isEmpty)
+
+        // Empty history with logs still reports staleness once 10 minutes have passed.
+        let emptyHistoryHealth = SourceHealth.all(
+            logs: [.claude: LogStatus(count: 1, changed: now - 3600, unreadable: 0)],
+            history: History(),
+            now: now
+        )
+        XCTAssertEqual(emptyHistoryHealth.map(\.source), [.claude])
+        XCTAssertEqual(emptyHistoryHealth[0].problem, "logs changed, but no replies found in them")
+
+        // Single-pass multi-source scan preserves Source.allCases ordering and ignores unknown/malformed keys.
+        var multi = History()
+        multi.add(sample(4, model: "m-old", source: .claude))
+        multi.add(sample(0, model: "m-new", source: .claude))
+        multi.add(sample(5, model: "gpt", source: .codex))
+        multi.add(sample(1, model: "pi-model", source: .pi))
+        multi.days[day(0), default: [:]]["unknown|model"] = DayStat()
+        multi.days[day(0), default: [:]]["malformed-key-without-pipe"] = DayStat()
+        multi.days[day(2)] = [:]
+
+        let latest = SourceHealth.latestDays(in: multi)
+        XCTAssertEqual(latest, [.claude: day(0), .codex: day(5), .pi: day(1)])
+
+        let multiLogs: [Source: LogStatus] = [
+            .claude: LogStatus(count: 2, changed: now - 3600, unreadable: 0),
+            .codex: LogStatus(count: 1, changed: now - 3600, unreadable: 0),
+            .grok: LogStatus(count: 1, changed: now - 3600, unreadable: 3),
+        ]
+        let multiHealth = SourceHealth.all(logs: multiLogs, history: multi, now: now)
+        XCTAssertEqual(multiHealth.map(\.source), [.claude, .codex, .grok, .pi])
+        XCTAssertNil(multiHealth[0].problem)
+        XCTAssertEqual(multiHealth[1].problem, "logs changed, but no replies found in them")
+        XCTAssertEqual(multiHealth[2].problem, "3 recent logs can't be read")
+        XCTAssertNil(multiHealth[3].problem)
+    }
+
+    @MainActor
+    func testStoreHealthUpdatesOnLogsHistoryAndClockChanges() async {
+        let store = Store()
+        var currentTime = noon(daysAgo: 0).timeIntervalSince1970
+        let initialMinute = Int(currentTime / 60)
+        store.nowProvider = { currentTime }
+
+        // Initial state: log changed 5 minutes ago, no history -> no problem yet (within 10-minute grace period).
+        store.setStateForTesting(
+            logs: [.claude: LogStatus(count: 1, changed: currentTime - 300, unreadable: 0)],
+            history: History(),
+            clockMinute: initialMinute
+        )
+        XCTAssertEqual(store.health.map(\.source), [.claude])
+        XCTAssertNil(store.health[0].problem)
+
+        // Advancing time without bumping clockMinute hits the cache.
+        currentTime += 600
+        XCTAssertNil(store.health[0].problem)
+
+        // Bumping clockMinute invalidates the cache and detects the stale log.
+        store.setStateForTesting(clockMinute: initialMinute + 10)
+        XCTAssertEqual(store.health[0].problem, "logs changed, but no replies found in them")
+
+        // Updating logs invalidates the cache immediately.
+        store.setStateForTesting(
+            logs: [.claude: LogStatus(count: 1, changed: currentTime - 900, unreadable: 2)]
+        )
+        XCTAssertEqual(store.health[0].problem, "2 recent logs can't be read")
+
+        // Clearing unreadable restores the stale-log problem; updating history clears it.
+        store.setStateForTesting(
+            logs: [.claude: LogStatus(count: 1, changed: currentTime - 900, unreadable: 0)]
+        )
+        XCTAssertEqual(store.health[0].problem, "logs changed, but no replies found in them")
+
+        var updatedHistory = History()
+        updatedHistory.add(sample(0, source: .claude))
+        updatedHistory.updatedAt = currentTime
+        store.setStateForTesting(history: updatedHistory)
+        XCTAssertNil(store.health[0].problem)
+    }
+
+    @MainActor
+    func testHealthBenchmark365Days() async {
+        let now = Date().timeIntervalSince1970
+        var h = History()
+        let activeSources = Source.allCases.filter { $0 != .omp }
+        for d in 0..<365 {
+            let dayKey = day(d)
+            var models: [String: DayStat] = [:]
+            for s in activeSources {
+                models[ModelKey.make(s, "model-a")] = DayStat()
+                models[ModelKey.make(s, "model-b")] = DayStat()
+            }
+            if d == 364 {
+                models[ModelKey.make(.omp, "model-old")] = DayStat()
+            }
+            h.days[dayKey] = models
+        }
+        h.updatedAt = now
+
+        let logs: [Source: LogStatus] = [
+            .claude: LogStatus(count: 1, changed: now - 3600, unreadable: 0),
+            .omp: LogStatus(count: 1, changed: now - 3600, unreadable: 0),
+        ]
+
+        let store = Store()
+        store.nowProvider = { now }
+        store.setStateForTesting(logs: logs, history: h, clockMinute: Int(now / 60))
+
+        let iterations = 50
+        let singlePassStart = Date().timeIntervalSinceReferenceDate
+        var singlePassResult: [SourceHealth] = []
+        for _ in 0..<iterations {
+            singlePassResult = SourceHealth.all(logs: logs, history: h, now: now)
+        }
+        let singlePassElapsed = Date().timeIntervalSinceReferenceDate - singlePassStart
+
+        // Warm the Store.health cache once, then measure cached reads.
+        _ = store.health
+        let cachedStart = Date().timeIntervalSinceReferenceDate
+        var cachedResult: [SourceHealth] = []
+        for _ in 0..<iterations {
+            cachedResult = store.health
+        }
+        let cachedElapsed = Date().timeIntervalSinceReferenceDate - cachedStart
+
+        XCTAssertEqual(cachedResult.map(\.source), singlePassResult.map(\.source))
+        XCTAssertEqual(cachedResult.map(\.problem), singlePassResult.map(\.problem))
+        XCTAssertLessThan(cachedElapsed, singlePassElapsed)
     }
 
     func testMergeTakesTheFullerDayPerToolAndNeverToday() {
