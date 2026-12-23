@@ -5,10 +5,7 @@
 A tiny macOS menu bar app that shows how fast your coding agents are generating, in **tokens per second**, per model, for **Claude Code**, **Codex**, **GitHub Copilot** (CLI), **Antigravity**, **OpenCode**, **Grok Build**, **pi** and **OMP** (oh-my-pi).
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
-    <img src="docs/screenshot-light.png" width="400" alt="Tokometer panel showing tokens/second per model">
-  </picture>
+  <img src="docs/demo.gif" width="520" alt="Tokometer in the menu bar: live tokens per second per model, with a warning when a model is slower than usual (demo data)">
 </p>
 
 No API keys, no proxies, no network access. Tokometer only reads the session logs these tools already write to your home directory.
@@ -27,7 +24,7 @@ No API keys, no proxies, no network access. Tokometer only reads the session log
 
 ## Install
 
-Requires macOS 14 or later.
+Requires an Apple Silicon Mac with macOS 14 or later.
 
 **With Homebrew:**
 
@@ -36,7 +33,7 @@ brew tap dzeveckij/tokometer https://github.com/dzeveckij/tokometer
 brew install --cask tokometer
 ```
 
-**From a release:** download `Tokometer-<version>.zip` from [Releases](https://github.com/dzeveckij/tokometer/releases), unzip, and move `Tokometer.app` to Applications. The app is not notarized, so on first launch right-click it → **Open**, or run:
+**From a release:** download `Tokometer-<version>.zip` from [Releases](https://github.com/dzeveckij/tokometer/releases), unzip, and move `Tokometer.app` to Applications. The app is not notarized, so macOS blocks the first launch. Allow it in **System Settings → Privacy & Security → Open Anyway**, or run:
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/Tokometer.app
@@ -117,3 +114,6 @@ Source layout:
 - `Store.swift`: samples, stats, settings
 - `App.swift`, `SettingsPage.swift`: menu bar UI and its settings
 
+## License
+
+[MIT](LICENSE)
