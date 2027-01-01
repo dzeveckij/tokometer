@@ -57,7 +57,7 @@ struct History: Codable {
     var version = currentVersion
     /// `currentImport` once every log on disk has been read into `days`. Bump that when a tool is
     /// added or more is recorded per day; reading logs again never loses or double counts anything.
-    static let currentImport = 1
+    static let currentImport = 2
     var importVersion: Int?
 
     /// "yyyy-MM-dd" -> model key -> stats

@@ -2,7 +2,7 @@
 
 # Tokometer
 
-A tiny macOS menu bar app that shows how fast your coding agents are generating, in **tokens per second**, per model, for **Claude Code**, **Codex**, **GitHub Copilot** (CLI), **Antigravity**, **OpenCode**, **Grok Build**, **pi** and **OMP** (oh-my-pi).
+A tiny macOS menu bar app that shows how fast your coding agents are generating, in **tokens per second**, per model, for **Claude Code**, **Codex**, **GitHub Copilot** (CLI), **Antigravity**, **OpenCode**, **Grok Build**, **pi**, **OMP** (oh-my-pi), **Gemini CLI**, **Qwen Code**, **Kimi Code**, **Kilo Code**, **MiMo Code**, **Cline**, **Goose**, **Hermes**, **Devin** (CLI) and **Junie**.
 
 <p align="center">
   <img src="docs/demo.gif" width="520" alt="Tokometer in the menu bar: live tokens per second per model, with a warning when a model is slower than usual (demo data)">
@@ -60,6 +60,17 @@ Speed is **output tokens ÷ wall-clock time** of a single model response, measur
 | Grok Build | `~/.grok/sessions/*/*/updates.jsonl` (or `$GROK_HOME`) | `turn_completed` usage `outputTokens` (includes reasoning), per model | `apiDurationMs`: time spent in model calls, tools excluded |
 | pi / OMP | `~/.pi/agent/sessions/` (or `$PI_CODING_AGENT_DIR`) and `~/.omp/agent/sessions/`, `*.jsonl` | assistant message `usage.output` (includes reasoning) | message start → `completedAt` (OMP) or the entry's own timestamp (pi), both before tools run |
 | OpenCode | `~/.local/share/opencode/opencode.db` (or `$XDG_DATA_HOME/opencode`; older versions' `storage/message/*.json` too) | assistant message `tokens.output` + `tokens.reasoning` | message created → stream finished (tool execution excluded) |
+| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.jsonl` | message `tokens.output` + `tokens.thoughts` | last prompt or finished tool → reply complete |
+| Qwen Code | `~/.qwen/projects/*/chats/*.jsonl` (or `$QWEN_HOME`) | `api_response` event `output_token_count`, plus thoughts where they're counted separately | the event's `duration_ms` |
+| Kimi Code | `~/.kimi-code/sessions/**/wire.jsonl` (or `$KIMI_CODE_HOME`) | `usage.record` `output` | request or step start → usage record, before tools run |
+| Kilo Code, MiMo Code | `~/.local/share/kilo/kilo*.db`, `~/.local/share/mimocode/mimocode*.db` (or under `$XDG_DATA_HOME`) | like OpenCode | message created → last text finished or tool started |
+| Cline | `~/.cline/data/sessions/*/*.messages.json` (or `$CLINE_DIR`) | message `metrics.outputTokens` | previous message (prompt or tool result) → reply complete |
+| Goose | `~/.local/share/goose/sessions/sessions.db` (or under `$XDG_DATA_HOME`) | message `usage.outputTokens` | the message's `usage.elapsedMs` |
+| Hermes | `~/.hermes/logs/agent.log*` (or `$HERMES_HOME`) | `out=` of each "API call" line | `latency=` of the same line |
+| Devin CLI | `~/.local/share/devin/cli/sessions.db` (or under `$XDG_DATA_HOME`) | message `metrics.output_tokens` | the message's `metrics.total_time_ms` |
+| Junie | `~/.junie/sessions/*/events.jsonl` (or `$JUNIE_HOME`) | `LlmResponseMetadataEvent` `outputTokens` | the call's `time` |
+
+Not supported, because their local files don't reliably have both the tokens and the time of each response: Cursor, Amp, Factory Droid, Kiro, Crush, Mistral Vibe, Augment, Zed and Copilot Chat in VS Code. OpenClaw has them, but compresses its transcripts with zstd, which macOS can't read without an extra library.
 
 Models are labeled by what actually ran:
 
@@ -69,6 +80,7 @@ Models are labeled by what actually ran:
 - **Grok Build:** labeled by the backend in each turn's usage (e.g. `grok-4.7-build`), with the model you picked (e.g. `grok-4.7`) shown as "requested". Grok logs usage per turn rather than per model call, so a Grok sample is a whole turn: its tokens over its total API time.
 - **pi / OMP:** OMP is a fork of pi with the same session format, so one parser reads both into separate sections. Models are labeled `provider/model` (e.g. `zai/gemini-4-argon`), since both tools reach the same model through many providers. Failed calls (rate limits, errors) are skipped.
 - **OpenCode:** models from OpenCode's own provider are shown by name; other providers keep a prefix (e.g. `openrouter/claude-sonnet-4-5`), since the same model can run at very different speeds through different providers. A non-default variant is shown like a tier (e.g. "· High").
+- **Kilo Code, MiMo Code, Cline, Goose, Hermes:** labeled `provider/model` in the same way, without the prefix for the tool's own provider.
 - **Antigravity:** the model you pick is often served by a different backend (e.g. `gemini-3.8-flash-high` by `gemini-3.8-flash-exp-a` or `gemini-3.8-flash-n`, which differ noticeably in speed). Rows show the backend that answered, with "requested …" underneath.
 
 To keep numbers honest:
@@ -106,10 +118,11 @@ Source layout:
 
 - `Scanner.swift`: incremental JSONL reader plus the Claude Code and Codex parsers
 - `Antigravity.swift`: SQLite + minimal protobuf reader for Antigravity
-- `OpenCode.swift`: OpenCode SQLite (current and older layouts) and JSON-file reader
+- `OpenCode.swift`: OpenCode SQLite (current and older layouts) and JSON-file reader, also for Kilo Code and MiMo Code
 - `Grok.swift`: Grok Build session log reader
 - `Pi.swift`: pi and OMP session log reader
 - `Copilot.swift`: GitHub Copilot CLI session log reader
+- `MoreTools.swift`: Gemini CLI, Qwen Code, Kimi Code, Cline, Goose, Hermes, Devin and Junie; the place to add a tool
 - `History.swift`: daily per-model summaries for 7 D / 30 D and the usual-speed baseline
 - `Store.swift`: samples, stats, settings
 - `App.swift`, `SettingsPage.swift`: menu bar UI and its settings

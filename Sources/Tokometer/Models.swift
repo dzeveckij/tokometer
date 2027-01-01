@@ -2,6 +2,7 @@ import Foundation
 
 enum Source: String, Codable, CaseIterable {
     case claude, codex, copilot, antigravity, opencode, grok, pi, omp
+    case gemini, qwen, kimi, kilo, mimo, cline, goose, hermes, devin, junie
 
     var label: String {
         switch self {
@@ -13,6 +14,16 @@ enum Source: String, Codable, CaseIterable {
         case .grok: return "Grok Build"
         case .pi: return "Pi"
         case .omp: return "OMP"
+        case .gemini: return "Gemini CLI"
+        case .qwen: return "Qwen Code"
+        case .kimi: return "Kimi Code"
+        case .kilo: return "Kilo Code"
+        case .mimo: return "MiMo Code"
+        case .cline: return "Cline"
+        case .goose: return "Goose"
+        case .hermes: return "Hermes"
+        case .devin: return "Devin"
+        case .junie: return "Junie"
         }
     }
 }

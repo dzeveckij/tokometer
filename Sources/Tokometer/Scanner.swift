@@ -24,7 +24,7 @@ struct FileState: Codable {
     /// Model names logged in this conversation: enum -> name -> count.
     var agyNames: [Int: [String: Int]]?
 
-    // OpenCode (SQLite): newest message time_updated already read, in ms.
+    // OpenCode and its forks (SQLite): newest message time_updated already read, in ms. Devin: newest row.
     var openCodeUpdated: Int64?
 }
 
@@ -124,10 +124,10 @@ final class Scanner: @unchecked Sendable {
             home.appendingPathComponent(".codex").path,
             resolvedGrokSessionsDir().path,
             resolvedCopilotSessionsDir().path,
-            resolvedOpenCodeDir().path,
             gemini.path,
             t3.path,
         ]
+        candidates += openCodeFamily().map(\.dir.path) + logTools().map(\.dir.path)
         for (dir, _) in resolvedPiAgentDirs() {
             candidates.append(dir.appendingPathComponent("sessions").path)
         }
@@ -304,6 +304,7 @@ final class Scanner: @unchecked Sendable {
         scanGrok(cutoff: cutoff, seenKeys: &seenKeys, now: now, &out)
         scanPiAgents(cutoff: cutoff, seenKeys: &seenKeys, now: now, &out)
         scanCopilot(cutoff: cutoff, seenKeys: &seenKeys, now: now, &out)
+        scanLogTools(cutoff: cutoff, seenKeys: &seenKeys, now: now, &out)
 
         countFailing(now: now)
 
@@ -359,10 +360,8 @@ final class Scanner: @unchecked Sendable {
         let codexConfigResolved = codexConfigURL.resolvingSymlinksInPath().standardizedFileURL.path
         let grokRoot = RootMatcher(resolvedGrokSessionsDir())
         let copilotRoot = RootMatcher(resolvedCopilotSessionsDir())
-        let openCodeURL = resolvedOpenCodeDir()
-        let openCodeDirPath = openCodeURL.standardizedFileURL.path
-        let openCodeRoot = RootMatcher(openCodeURL)
-        let openCodeMsgPrefix = openCodeDirPath + "/storage/message/"
+        let openCodeRoots = openCodeFamily().map { (RootMatcher($0.dir), $0) }
+        let toolRoots = logTools().map { (RootMatcher($0.dir), $0) }
         let piRoots = resolvedPiAgentDirs().map { (RootMatcher($0.0.appendingPathComponent("sessions")), $0.1) }
         let geminiRoot = RootMatcher(antigravityRoots?.gemini ?? home.appendingPathComponent(".gemini"))
         let t3Root = RootMatcher(antigravityRoots?.t3 ?? home.appendingPathComponent(".t3/userdata/providers/antigravity"))
@@ -371,7 +370,8 @@ final class Scanner: @unchecked Sendable {
         var touchedStreamKeys = Set<String>()
         var goneStreamKeys: [String] = []
         var agyDBs = Set<String>()
-        var openCodeDBs = Set<String>()
+        var openCodeDBs: [String: Source] = [:]
+        var toolFiles: [String: LogTool] = [:]
         var openCodeJSONs = Set<String>()
         var grokFiles = Set<String>()
         var copilotFiles = Set<String>()
@@ -411,19 +411,27 @@ final class Scanner: @unchecked Sendable {
                 if parts.count == 4, parts[2] == "conversations" {
                     agyDBs.insert(dbPath)
                 }
-            } else if let path = openCodeRoot.match(rawPath) {
-                if path.hasPrefix(openCodeMsgPrefix), path.hasSuffix(".json"), openCodeRoot.matchVisible(path) != nil {
+            } else if let (root, member) = openCodeRoots.first(where: { $0.0.match(rawPath) != nil }), let path = root.match(rawPath) {
+                if member.source == .opencode, path.hasPrefix(root.canonical + "storage/message/"), path.hasSuffix(".json"),
+                   root.matchVisible(path) != nil {
                     openCodeJSONs.insert(path)
-                } else if (path as NSString).deletingLastPathComponent == openCodeDirPath,
-                          let dbPath = stripSQLiteSidecar(path),
-                          (dbPath as NSString).lastPathComponent.hasPrefix("opencode") {
-                    openCodeDBs.insert(dbPath)
+                } else if root.depth(path) == 1, let dbPath = stripSQLiteSidecar(path),
+                          (dbPath as NSString).lastPathComponent.hasPrefix(member.prefix) {
+                    openCodeDBs[dbPath] = member.source
                 }
             } else if let path = grokRoot.matchVisible(rawPath), path.hasSuffix("/updates.jsonl") {
                 grokFiles.insert(path)
             } else if let path = copilotRoot.match(rawPath), path.hasSuffix("/events.jsonl"), copilotRoot.depth(path) == 2 {
                 // Only <session-state>/<id>/events.jsonl, the one file per session full scans read.
                 copilotFiles.insert(path)
+            } else if let (root, tool) = toolRoots.first(where: { $0.0.match(rawPath) != nil }), let path = root.match(rawPath) {
+                if case .database = tool.reader {
+                    if root.depth(path) == 1, let dbPath = stripSQLiteSidecar(path), tool.matches((dbPath as NSString).lastPathComponent) {
+                        toolFiles[dbPath] = tool
+                    }
+                } else if root.matchVisible(path) != nil, tool.matches((path as NSString).lastPathComponent) {
+                    toolFiles[path] = tool
+                }
             } else if rawPath.hasSuffix(".jsonl") {
                 for (root, src) in piRoots {
                     if let path = root.match(rawPath) {
@@ -458,6 +466,7 @@ final class Scanner: @unchecked Sendable {
         if !grokFiles.isEmpty { scanGrokPaths(grokFiles, cutoff: cutoff, now: now, &out) }
         if !piEntries.isEmpty { scanPiAgentPaths(piEntries, cutoff: cutoff, now: now, &out) }
         if !copilotFiles.isEmpty { scanCopilotPaths(copilotFiles, cutoff: cutoff, now: now, &out) }
+        if !toolFiles.isEmpty { readLogs(toolFiles.map { ($0.key, $0.value) }, cutoff: cutoff, now: now, &out) }
 
         if !out.isEmpty || !short.isEmpty {
             finishScan(out, now: now)
@@ -527,8 +536,8 @@ final class Scanner: @unchecked Sendable {
                     st.offset = forEachLine(path: job.path, from: st.offset, buffer: buffer) { line in
                         Scanner.handleCodexLine(line, defaultTier: defaultTier, &st, &items, &threadTiers)
                     }
-                case .copilot, .antigravity, .opencode, .grok, .pi, .omp:
-                    break
+                default:
+                    break   // read elsewhere
                 }
                 ptr[i] = StreamResult(state: st, items: items, threadTiers: threadTiers)
             }
